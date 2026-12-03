@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "1.0.5rc6"
+__version__ = "1.0.5rc7"
 
 # `SocketTrader.exe --version` / `python SocketTrader.py --version`: answered
 # before any import so installers and build checks get it in milliseconds.
@@ -16207,6 +16207,8 @@ def _fills_cut_row(account: str, root: str, instrument: str, pieces: list[dict],
 
 FILLS_MAX_COMM_PER_SIDE = 10.0   # $/contract/side: a realized dip above this is a loss, not a commission
 FILLS_PARK_HOLD_S = 2.5          # a commission-sized dip waits this long for an exit row before it is parked
+FILLS_POOL_HOLD_S = 3.0          # realized covering more than the rows waiting waits this long for the rest
+FILLS_LATE_COST_AGE_S = 120.0    # a lot entered longer ago than this is not what a stray fee paid for
 _fills_money: dict[str, list[tuple[float, float]]] = {}   # account -> (ts, $) realized moves with nothing to take them yet
 
 
@@ -16234,6 +16236,125 @@ def _fills_row_order_still_filling(account: str, row: dict) -> bool:
         state, qty = rec[1], rec[3]
         return state == "Partially filled" and int(row.get("qty") or 0) < int(qty or 0)
     return False
+
+
+def _fills_park_late_cost(account: str, amount: float, ts: float) -> bool:
+    """A fee-sized debit with no row to take it and a position open the
+    snapshot agrees with: that is what it cost to get on, reaching the
+    snapshot after its entry's window had closed (a poll skipped as
+    stale, a slow bridge, a commission NinjaTrader books a beat late).
+
+    Park it on the open lots, so the row at exit carries it as any entry
+    commission does. The alternative was an "unobserved fill" row for a
+    few dollars of fees — a line in the trade log that reads like a
+    trade nobody saw and is nothing of the kind (SimWhop 2026-11-17:
+    −$2.18; Sim101 2026-11-23: −$2.40). The rate is NOT learned from it:
+    unlike a dip inside its entry's window, this one is only probably a
+    commission."""
+    global _fills_dirty
+    if amount >= 0 or any(k[0] == account for k in _fills_mismatch):
+        return False
+    # Only a lot this fee could be FOR: recently entered, and nothing
+    # parked on it yet. A lot that already carries its commission does
+    # not pay a second one, and an old one is not what this bought.
+    lots = [(key, lot) for key, group in _fills_lots.items() if key[0] == account
+            for lot in group
+            if int(lot.get("qty") or 0) and not float(lot.get("cost") or 0.0)
+            and ts - float(lot.get("ts") or 0) <= FILLS_LATE_COST_AGE_S]
+    qty = sum(abs(int(l["qty"])) for _, l in lots)
+    if not qty:
+        return False
+    # Measured against what these lots' commissions are KNOWN to cost
+    # wherever the rate has been learned. A loss whose exit line was
+    # never read is money with a trade behind it, and must stay visible
+    # as an unseen row rather than disappearing into an open position:
+    # "$10 a contract" is a wide enough door for a 5-lot book to let a
+    # $40 scratch trade through, the learned rate is not.
+    # A root with no rate of its own is measured against the account's
+    # other markets: commissions there are the same order of money, and
+    # that is a far narrower door than "$10 a contract". Only an account
+    # that has never learned a rate at all — its first trade since a
+    # fresh install — falls back to the generic bound.
+    known = max((r for (acct, _), r in _fills_comm.items() if acct == account), default=None)
+    rates = [_fills_comm.get(key) or known for key, _ in lots]
+    if all(rates):
+        ceiling = 1.5 * sum(r * abs(int(l["qty"])) for r, (_, l) in zip(rates, lots))
+    else:
+        ceiling = FILLS_MAX_COMM_PER_SIDE * qty
+    if abs(amount) > ceiling:
+        return False
+    for _, lot in lots:
+        share = amount * abs(int(lot["qty"])) / qty
+        lot["cost"] = round(float(lot.get("cost") or 0.0) + share, 4)
+    _fills_dirty = True
+    return True
+
+
+def _fills_pool_overshoots(account: str, rows: list[dict], pool: float) -> bool:
+    """Does this realized move cover more than the rows waiting for it?
+
+    Two positions stopped out in the same second reach the snapshot as
+    ONE realized move, and the tail may have read only the first exit
+    line — the second is in the log, a pass behind. Handed to whichever
+    row happens to be ready, the other trade's dollars land on it
+    (2026-11-19 SimWhop: −$454.36 booked on a −$220 trade; 2026-11-09
+    Sim84651238: a +$1,270 winner paid into an MNQ row) and the row cut
+    a moment later finds the money gone, ending up holding only its own
+    parked commission — the $0.00-and-fees rows. Two tells, either of
+    which means wait for the rest:
+
+    * the lots still hold a position the snapshot has already let go —
+      an exit the tail has not read yet; or
+    * the pool is further from what these rows' own fills made than any
+      commission could be.
+
+    Judged only while the money is young enough to wait (the caller):
+    what nothing ever claims still goes to the late path as before."""
+    if any(k[0] == account for k in _fills_mismatch):
+        return True
+    gross, qty = 0.0, 0
+    for r in rows:
+        g = r.get("gross")
+        if g is None:
+            return False          # a position adopted at a restart: nothing to compare
+        gross += float(g)
+        qty += abs(int(r.get("qty") or 0))
+    return abs(pool - gross) > FILLS_MAX_COMM_PER_SIDE * 2 * max(qty, 1) + 1.0
+
+
+def _fills_split_by_fills(account: str, rows: list[dict], pool: float) -> bool:
+    """Share one realized move between the rows it closed, by what each
+    row's own fills made.
+
+    The rows' prices are exact and so is the total: all that is inferred
+    is which row paid which part of the commission, and that follows the
+    learned per-contract rate (two markets in one move — an NQ and an
+    MNQ leg — are charged at their own rates, not averaged). Splitting
+    by each row's estimate instead, as this used to, put a loss on the
+    winner whenever the two legs went opposite ways. False when the
+    money does not match the fills, leaving the caller its estimate."""
+    gross = [r.get("gross") for r in rows]
+    if any(g is None for g in gross):
+        return False
+    qtys = [abs(int(r.get("qty") or 0)) or 1 for r in rows]
+    comm = round(sum(float(g) for g in gross) - pool, 2)
+    if not -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * sum(qtys):
+        return False
+    want = [(_fills_comm.get((account, r.get("symbol"))) or 0.0) * q
+            for r, q in zip(rows, qtys)]
+    if sum(want) > 0:
+        shares = [comm * w / sum(want) for w in want]
+    else:
+        shares = [comm * q / sum(qtys) for q in qtys]
+    for r, g, share in zip(rows, gross, shares):
+        r["pnl"] = round(float(g) - share + float(r.get("cost") or 0.0), 2)
+        r["approx"] = False
+    target = round(pool + sum(float(r.get("cost") or 0.0) for r in rows), 2)
+    residual = round(target - sum(r["pnl"] for r in rows), 2)
+    if abs(residual) >= 0.005:
+        big = max(rows, key=lambda r: abs(float(r.get("gross") or 0.0)))
+        big["pnl"] = round(big["pnl"] + residual, 2)
+    return True
 
 
 def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
@@ -16287,21 +16408,35 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # made. An entry that already closed inside the window (a
         # one-second stop-out) is part of a row here, and its commission
         # belongs in that row.
-        _fills_money.pop(account, None)
         pool = dreal
+        park: list[tuple[dict, float]] = []
         for t, root, q in opened:
             rate = _fills_comm.get((account, root))
             lot = next((l for l in _fills_lots.get((account, root)) or []
                         if abs(l["ts"] - t) < 0.5), None)
             if lot is not None and rate:
                 pool += rate * q
-                lot["cost"] = round(float(lot.get("cost") or 0.0) - rate * q, 4)
+                park.append((lot, rate * q))
         rows = [r for _, r in waiting]
+        if age < FILLS_POOL_HOLD_S and _fills_pool_overshoots(account, rows, pool):
+            # More closed than these rows account for: wait for the row
+            # whose exit line the tail has not reached yet. Only a tail
+            # pass or two — FILLS_MONEY_WINDOW_S is measured from the
+            # ROW, so holding to the end of the money's own window would
+            # release it after the rows it was held for had already aged
+            # out of the wait list, leaving it to be parked on an
+            # unrelated lot (and taught as that lot's commission rate).
+            # Released, it is assigned exactly as it was before.
+            _fills_money[account] = pend[-16:]
+            return False
+        _fills_money.pop(account, None)
+        for lot, amount in park:
+            lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
         if len(rows) == 1:
             r = rows[0]
             r["pnl"] = round(pool + float(r.get("cost") or 0.0), 2)
             r["approx"] = False
-        else:
+        elif not _fills_split_by_fills(account, rows, pool):
             weights = [abs(float(r.get("pnl") or 0.0)) or float(r.get("qty") or 1) for r in rows]
             total = sum(weights) or 1.0
             for r, w in zip(rows, weights):
@@ -16366,6 +16501,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
     else:
         _fills_money.pop(account, None)
     if abs(stale) < 0.005:
+        return False
+    if _fills_park_late_cost(account, stale, ts):
         return False
     return _pnl_settle_late(account, stale, date, trades, ts, shape)
 
@@ -16671,7 +16808,12 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
             # split (≈) is what a rebuild is for, and yields to its twin
             # — unless it is young enough to still be waiting for them.
             exact = t.get("fills") and not t.get("late") and not t.get("approx")
-            if young or exact:
+            # An `unseen` row is the settle-up's IOU for money with no
+            # trade behind it — the very thing the log can now name. It
+            # is never kept, however young, or the replay's real rows
+            # would be added on top of it and the day would count the
+            # same money twice.
+            if (young or exact) and not t.get("unseen"):
                 own.append(t)
         for acct, rows in list(by_acct.items()):
             rows[:] = [r for r in rows if not any(twin(r, o) for o in own)]
@@ -16737,7 +16879,16 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
         # lines first, then works for seconds outside the lock) are not
         # in `old_rows` and not in the log it replayed: keep them, or a
         # REBUILD pressed during a trade would erase that trade.
-        fresh = [t for t in day["trades"] if not any(t is o for o in old_rows)]
+        # Rows the live engine cut after `old_rows` was taken are kept —
+        # except the settle-up's own IOU. Now that the replay runs on a
+        # thread, a poll can mint an `unseen` row for the whole restart
+        # gap while this is between reading the log and writing the day;
+        # kept, it stands beside the very trades it stood in for and the
+        # day counts that money twice (it can never be dropped as a twin
+        # either: an unseen row has no market, side or size to match on).
+        fresh = [t for t in day["trades"]
+                 if not any(t is o for o in old_rows)
+                 and not (t.get("unseen") and t.get("account") in by_acct)]
         if fresh:
             # A fill whose line was already in the log when it was read,
             # but whose live row was cut after `old_rows` was taken, is in
@@ -16766,6 +16917,48 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
                 f"{', '.join(sorted(by_acct))}" + (f"; kept as recorded: {', '.join(report['kept'])}"
                                                     if report["kept"] else ""))
     return report
+
+
+_pnl_recovered: set[str] = set()     # session dates already recovered this run
+_pnl_recovery_thread: threading.Thread | None = None   # the replay in flight, for anything that must wait on it
+
+
+def _pnl_recover_session(date: str, ts: float) -> None:
+    """A restart lands mid-session: replay NinjaTrader's log for the
+    session so the fills this app was down for reach the record as the
+    trades they were.
+
+    Without it the settle-up books that money as `unseen` — "unobserved
+    fill", with no market, side or size, because a snapshot engine that
+    was not running has nothing to attribute it with. The log was
+    running. 2026-11-25 is four such rows in one second, one evening
+    restart; the operator closes the console most evenings, so this was
+    every restart.
+
+    Once per session per run, and only while the log is in view. The
+    rebuild's own rules decide what may be replaced: rows this run cut
+    and settled exactly are kept, estimates and `unseen` rows are what
+    it is for. Failure is not fatal — the settle-up still backs it up on
+    the next poll."""
+    if not _nt_log_dir():
+        return
+    # The same one-at-a-time rule a REBUILD obeys: the operator can press
+    # it while this runs, and two replays of one day must not interleave.
+    if not _pnl_rebuild_lock.acquire(blocking=False):
+        return
+    try:
+        rep = _pnl_rebuild_day(date, live=True)
+    except Exception as exc:
+        logger.warning(f"PNL RECOVERY  {date}: could not replay the log — {exc}")
+        return
+    finally:
+        _pnl_rebuild_lock.release()
+    if rep.get("rows"):
+        logger.info(f"PNL RECOVERY  {date}: {rep['rows']} row(s) read back from "
+                    f"NinjaTrader's log for {', '.join(rep['replaced'])}"
+                    + (f"; {rep['unseen']} gap(s) still unseen" if rep["unseen"] else ""))
+    elif rep.get("note"):
+        logger.info(f"PNL RECOVERY  {date}: {rep['note']}")
 
 
 def _pnl_backup_shard(month: str) -> str | None:
@@ -16918,6 +17111,16 @@ def _pnl_observe(live: dict, now: float | None = None,
     ts = now if now is not None else time.time()
     _fills_note_point_values(live)
     fills = _fills_active(ts)
+    # First sight of anything this run: the fills that happened while this
+    # app was down are in NinjaTrader's log. Let this pass bring the
+    # balances in and hold the settle-up back one poll, then read them
+    # back below — the gap it would have minted as `unseen` is a trade
+    # the log can name. Judged on the log FOLDER, not on whether the tail
+    # has read anything yet: at boot the first snapshot often arrives
+    # before the tail's first pass, and waiting for it would mean the
+    # settle-up had already minted the row this is here to avoid.
+    recovering = (not _pnl_prev and date not in _pnl_recovered
+                  and bool(_nt_log_dir()))
     with _pnl_lock:
         # The live month, flushing any previous one on the way in.
         hist_days = _pnl_hot(date[:7])
@@ -17010,9 +17213,11 @@ def _pnl_observe(live: dict, now: float | None = None,
                         meta["avg"] = _pnl_avg_price(row, root)
                     meta["side"] = 1 if qty > 0 else -1
                 # Falls through to the session settle-up below: a restart
-                # is one of the ways a fill goes unseen in the first place.
-                if _pnl_settle_session(name, acct_day, cash, shape,
-                                       day["trades"], date, ts, settled):
+                # is one of the ways a fill goes unseen in the first place
+                # — unless the log can still be read back for it, which is
+                # what `recovering` is about to do with this same gap.
+                if not recovering and _pnl_settle_session(
+                        name, acct_day, cash, shape, day["trades"], date, ts, settled):
                     _pnl_dirty = True
                 continue
 
@@ -17281,6 +17486,20 @@ def _pnl_observe(live: dict, now: float | None = None,
             _pnl_dirty = True
         if day_is_new and (day["accounts"] or day["trades"]):
             hist_days[date] = day
+    if recovering:
+        # In a thread of its own: this runs on the event loop, and
+        # reading a session out of NinjaTrader's log is seconds of work
+        # on a busy day (19 MB is ~4 s) — the web server, the bracket
+        # guard and the dispatch path would all stop for it. Started
+        # after the balances landed above, so the day's `last` is this
+        # moment's and the recovered rows reconcile against it; the
+        # replay takes the record's lock itself.
+        global _pnl_recovery_thread
+        _pnl_recovered.add(date)
+        _pnl_recovery_thread = threading.Thread(
+            target=_pnl_recover_session, args=(date, ts),
+            name="pnl-recovery", daemon=True)
+        _pnl_recovery_thread.start()
 
 
 LOG_TAIL_MAX_LINES = 5000

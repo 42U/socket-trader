@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.0.5rc7 — 2026-12-02 (pre-release)
+
+Why a trade could show $0.00, or its commission and nothing else, and
+why the log kept saying "unobserved fill".
+
+### Fixed
+- **Two closes in the same second: one row took both trades' dollars.**
+  NinjaTrader reports the realized move for both the instant they book,
+  but the tail may have read only the first exit line — so the single
+  row waiting took the lot. 2026-11-19 SimWhop: −$454.36 booked on a
+  −$220 trade, its sibling left holding just its −$4.36 commission.
+  2026-11-09 Sim84651238: a +$1,270 winner recorded as −$2.18 while an
+  MNQ row read +$1,065. That is where every "$0.00 and fees" row came
+  from. Realized that covers more than the rows waiting for it — the
+  lots still hold a position the snapshot has let go, or the money is
+  further from those rows' own fills than any commission could be — now
+  waits a tail pass or two for the row still coming, and pays out
+  exactly as before if nothing else claims it.
+- **One move shared between several rows is split by their fills**, each
+  row's exact gross less its own market's learned commission rate,
+  instead of by each row's estimate. Split by estimate, a winner and a
+  loser closing together could come out as two losses (NQ +$500 with
+  MNQ −$100 read +$327 / +$70).
+- **"Unobserved fill" after a restart.** Every fill that landed while
+  this app was down reached the record as money with no market, side or
+  size — a snapshot engine that was not running has nothing to
+  attribute it with. The log was running: the first poll after a
+  restart now replays NinjaTrader's log for the session, off the event
+  loop, and reads those trades back as the trades they were. A REBUILD
+  no longer keeps an `unseen` row beside the trade that replaces it.
+- **"Unobserved fill" for a few dollars of fees.** A fee-sized debit
+  reaching the snapshot after its entry's window had closed became a
+  row of its own (SimWhop 2026-11-17: −$2.18; Sim101 2026-11-23:
+  −$2.40). It is parked on the position it paid for — but only onto a
+  recently entered lot that carries no fee yet, and, where the rate is
+  known, only up to what that lot's commission can be, so a scratch
+  trade's loss stays a visible row instead of disappearing into an open
+  position.
+
 ## 1.0.5rc6 — 2026-11-06 (pre-release)
 
 One release for everything a cold review of rc4–rc5 turned up, instead of
