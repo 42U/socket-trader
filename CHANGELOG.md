@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.0.5 — 2026-12-02
+
+The accuracy release: the trade log and the P&L calendar agree with
+NinjaTrader to the cent. Everything below rc1–rc7, as one version.
+
+The change underneath all of it is where a trade row comes from. It used
+to be inferred from the difference between two position snapshots two
+seconds apart, which cannot see a leg that opened and closed between
+them, cannot tell three legs of one signal apart, and has to estimate
+the dollars from prices. Rows are now cut from NinjaTrader's own
+execution lines — every fill a row, with its real entry, exit, size,
+strategy and exit kind — and the dollars on each row are NinjaTrader's
+own realized figures, commissions included.
+
+### What that fixed
+- Trades that left no row at all: a leg stopped out inside one poll, a
+  position adopted at a restart, an account traded by hand with its
+  follow switched off.
+- Rows showing `$0.00`, `≈`, or a commission where the trade's P&L
+  belongs — money handed to the wrong row, or to no row.
+- "Unobserved fill" rows: money with no trade behind it, from fills that
+  landed while the app was down or inside a blind spot. The session's
+  log is now read back after a restart, so those become the trades they
+  were.
+- Day and month totals that drifted from the account balance, and a
+  mid-day "Reset P&L" that undid itself on the next poll.
+- REBUILD: any session can be re-cut from NinjaTrader's log, and doing
+  it no longer detaches the live engine from the record.
+
+Alongside it: the account modal reads live limits, the TUI no longer
+prints a traceback when a browser tab closes, `GET /api/log` serves the
+log to the page, and the dashboard tile stops inventing transfers.
+
+Per-change detail is in the rc entries below.
+
 ## 1.0.5rc7 — 2026-12-02 (pre-release)
 
 Why a trade could show $0.00, or its commission and nothing else, and
