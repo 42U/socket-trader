@@ -178,6 +178,8 @@ def isolate_pnl_history(tmp_path_factory):
     st._pnl_cache.clear()
     st._pnl_migrated = False
     st._pnl_prev.clear()
+    st._pnl_recovered.clear()
+    st._pnl_recovery_thread = None
     st._pnl_open_meta.clear()
     st._pnl_recent.clear()
     st._pnl_stable.clear()
@@ -203,6 +205,8 @@ def isolate_pnl_history(tmp_path_factory):
     st._pnl_cache.clear()
     st._pnl_migrated = False
     st._pnl_prev.clear()
+    st._pnl_recovered.clear()
+    st._pnl_recovery_thread = None
     st._pnl_open_meta.clear()
     st._pnl_recent.clear()
     st._pnl_stable.clear()
@@ -7398,6 +7402,140 @@ class TestFillsEngine:
         assert t["pnl"] == -259.36 and t["approx"] is False
         assert not any(r.get("unseen") for r in self.day()["trades"])
 
+    # A second position on the same account, on its own root, entered and
+    # stopped out alongside the first (SimTEST holds NQ and MNQ at once).
+    T2_ENTRY = ("2026-11-05 11:00:02:560|1|32|Order='c1c1c1c1c1c14820a387b5b1b60b6264/SimTEST' Name='Entry' "
+                "New state='Filled' Instrument='MNQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 "
+                "Type='Market' Time in force=DAY Oco='' Filled=1 Fill price=26977.75 Error='No error' Native error=''")
+    T2_X = ("2026-11-05 11:00:02:566|1|8|Execution='c2c2c2c2c26498daf87ad3c62b1ac2d1' Instrument='MNQ DEC26' Account='SimTEST' "
+            "Exchange=Default Price=26977.75 Quantity=1 Market position=Short Operation=Operation_Add "
+            "Order='c1c1c1c1c1c14820a387b5b1b60b6264' Time='11/05/2026 11:00:02'")
+    T2_POS = ("2026-11-05 11:00:02:566|1|64|Instrument='MNQ DEC26' Account='SimTEST' Average price=26977.75 "
+              "Quantity=1 Market position=Short Operation=Operation_Add")
+    T2_STOP = ("2026-11-05 11:00:03:330|1|32|Order='c3c3c3c3caca49e59b927ece1e6563f4/SimTEST' Name='Stop1' "
+               "New state='Filled' Instrument='MNQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26989.5 "
+               "Quantity=1 Type='Stop Market' Time in force=GTC Oco='c4c4c4c4084a46b79dfd0054b31daeb2' Filled=1 "
+               "Fill price=26989.75 Error='No error' Native error=''")
+    T2_X_OUT = ("2026-11-05 11:00:03:356|1|8|Execution='c5c5c5c53293ae4fceafcf6cb599f7380' Instrument='MNQ DEC26' Account='SimTEST' "
+                "Exchange=Default Price=26989.75 Quantity=1 Market position=Long Operation=Operation_Add "
+                "Order='c3c3c3c3caca49e59b927ece1e6563f4' Time='11/05/2026 11:00:03'")
+    T2_FLAT = ("2026-11-05 11:00:03:356|1|64|Instrument='MNQ DEC26' Account='SimTEST' Average price=0 Quantity=0 "
+               "Market position=Flat Operation=Remove")
+
+    @staticmethod
+    def _obs(payload, now):
+        st._nt_tail_seen = now                       # the tail is keeping up
+        st._pnl_observe(payload, now=now)
+
+    def _two_open(self):
+        """Both positions on, each entry's commission parked at its own rate."""
+        self.stage()
+        self._obs(_plive(_prow("SimTEST", 92_000.0, [], realized=0.0)), self.t0 - 2)
+        self.feed(self.OIF_TEST, self.TEST_ENTRY, self.TEST_X, self.TEST_POS)
+        x = st._nt_log_stamp_ms(self.TEST_X)
+        one = _plive(_prow("SimTEST", 91_997.82, [_ppos("NQ 12-26", -1, 26978.5)], realized=-2.18))
+        self._obs(one, x + 0.5)
+        self._obs(one, x + 3.5)                       # parked: NQ rate 2.18
+        self.feed(self.T2_ENTRY, self.T2_X, self.T2_POS)
+        two = _plive(_prow("SimTEST", 91_997.17,
+                           [_ppos("NQ 12-26", -1, 26978.5), _ppos("MNQ 12-26", -1, 26977.75)],
+                           realized=-2.83))
+        self._obs(two, x + 4.0)
+        self._obs(two, x + 6.5)                       # parked: MNQ rate 0.65
+        assert st._fills_comm[("SimTEST", "NQ")] == 2.18 and st._fills_comm[("SimTEST", "MNQ")] == 0.65
+        return x
+
+    def test_a_pool_nothing_else_claims_is_paid_out_as_it_always_was(self):
+        """The wait for a sibling row is a tail pass or two, not the whole
+        money window: released any later, the rows it was held FOR have
+        aged out of the wait list, and it would be parked on whatever lot
+        is still open — and taught as that lot's commission rate."""
+        self._two_open()
+        late = lambda l: l.replace("11:00:03:", "11:00:20:")
+        self.feed(late(self.TEST_STOP), late(self.TEST_X_OUT), late(self.TEST_FLAT))
+        xo = st._nt_log_stamp_ms(late(self.TEST_X_OUT))
+        flat = _plive(_prow("SimTEST", 91_715.34, [], realized=-284.66))
+        self._obs(flat, xo + 0.6)
+        assert st._fills_money["SimTEST"]                   # held for a row that never comes
+        self._obs(flat, xo + 4.0)                           # past FILLS_POOL_HOLD_S
+        (nq,) = self.rows("SimTEST")
+        assert nq["pnl"] == -284.01 and nq["approx"] is False   # exactly what it paid before
+        assert "SimTEST" not in st._fills_money
+        assert st._fills_comm[("SimTEST", "MNQ")] == 0.65   # the open lot's rate is not rewritten
+        assert st._fills_lots[("SimTEST", "MNQ")][0]["cost"] == -0.65
+
+    def test_a_loss_is_never_folded_into_an_open_position_as_a_fee(self):
+        """A scratch trade whose exit line was never read is money with a
+        trade behind it. Folded onto an open lot it vanishes from the log
+        and comes back out of an unrelated trade's P&L; "$10 a contract"
+        is a wide enough door to let it through, the learned rate is
+        not."""
+        x = self._two_open()
+        lot = st._fills_lots[("SimTEST", "MNQ")][0]
+        lot["qty"], lot["cost"] = -5, 0.0                     # a 5-lot book, its fee never landed
+        held = _plive(_prow("SimTEST", 91_957.17,
+                            [_ppos("NQ 12-26", -1, 26978.5), _ppos("MNQ 12-26", -5, 26977.75)],
+                            realized=-42.83))
+        for k in range(8):
+            self._obs(held, x + 10.0 + 2 * k)
+        # $40 over six open contracts reads as "under $10 a contract";
+        # against MNQ's learned 65c it does not.
+        assert lot["cost"] == 0.0 and st._fills_lots[("SimTEST", "NQ")][0]["cost"] == -2.18
+        (gap,) = [r for r in self.day()["trades"] if r.get("unseen")]
+        assert gap["pnl"] == -40.0 and gap["account"] == "SimTEST"
+
+    def test_a_fee_arriving_after_its_window_is_parked_not_made_a_row(self):
+        """SimWhop 2026-11-17, Sim101 2026-11-23: −$2.18 and −$2.40 of
+        entry commission reached the snapshot after the entry's window
+        had closed, and each became an "unobserved fill" in the trade
+        log. With the position open and the book agreeing, a fee-sized
+        debit is what it cost to get on."""
+        self.stage()
+        self._obs(_plive(_prow("SimTEST", 92_000.0, [], realized=0.0)), self.t0 - 2)
+        self.feed(self.OIF_TEST, self.TEST_ENTRY, self.TEST_X, self.TEST_POS)
+        x = st._nt_log_stamp_ms(self.TEST_X)
+        held = _plive(_prow("SimTEST", 91_997.82, [_ppos("NQ 12-26", -1, 26978.5)], realized=-2.18))
+        self._obs(held, x + 20.0)                     # the dip lands long after the entry
+        for k in range(1, 7):
+            self._obs(held, x + 20.0 + 2 * k)         # ... and goes stale waiting for a row
+        assert not any(r.get("unseen") for r in self.day()["trades"])
+        assert st._fills_lots[("SimTEST", "NQ")][0]["cost"] == -2.18
+        assert "SimTEST" not in st._fills_money
+        # It rides to the exit row, as a parked commission does.
+        late = lambda l: l.replace("11:00:03:", "11:01:03:")
+        self.feed(late(self.TEST_STOP), late(self.TEST_X_OUT), late(self.TEST_FLAT))
+        xo = st._nt_log_stamp_ms(late(self.TEST_X_OUT))
+        self._obs(_plive(_prow("SimTEST", 91_740.64, [], realized=-259.36)), xo + 0.6)
+        (t,) = self.rows("SimTEST")
+        assert t["pnl"] == -259.36 and t["approx"] is False
+
+    def test_two_closes_in_one_second_are_not_both_paid_to_the_first_row(self):
+        """2026-11-19 09:44:02, SimWhop: two positions stopped out in the
+        same second. The tail had read one exit line when the poll landed
+        carrying BOTH closes' money, and the single row waiting took all
+        of it — −$454.36 booked on a −$220 trade — while the second row,
+        cut a moment later, was left holding just its parked commission
+        (−$4.36 on a −$230 trade). A pool that cannot be this row's alone
+        waits for the row it also belongs to."""
+        self._two_open()
+        late = lambda l: l.replace("11:00:03:", "11:00:20:")
+        self.feed(late(self.TEST_STOP), late(self.TEST_X_OUT), late(self.TEST_FLAT))
+        xo = st._nt_log_stamp_ms(late(self.TEST_X_OUT))
+        (nq,) = self.rows("SimTEST")
+        assert nq["symbol"] == "NQ" and nq["gross"] == -255
+        nq["pnl"] = -999.0                            # whatever the estimate was, the money decides
+        flat = _plive(_prow("SimTEST", 91_715.34, [], realized=-284.66))
+        self._obs(flat, xo + 0.6)                     # NinjaTrader flat; both exits in one move
+        assert nq["pnl"] == -999.0                    # not touched: this pool is not NQ's alone
+        assert st._fills_money["SimTEST"]             # held for the row still coming
+        self.feed(late(self.T2_STOP), late(self.T2_X_OUT), late(self.T2_FLAT))
+        self._obs(flat, xo + 1.6)
+        rows = {t["symbol"]: t for t in self.rows("SimTEST")}
+        assert rows["NQ"]["pnl"] == -259.36 and rows["NQ"]["approx"] is False
+        assert rows["MNQ"]["pnl"] == -25.30 and rows["MNQ"]["approx"] is False
+        assert "SimTEST" not in st._fills_money
+        assert not any(r.get("unseen") or r.get("late") for r in self.day()["trades"])
+
     def test_entry_commission_is_learned_and_parked_on_the_lot(self):
         self.stage()
         st._pnl_observe(_plive(_prow("SimTEST", 92_000.0, [], realized=0.0)), now=self.t0 - 2)
@@ -8129,6 +8267,64 @@ class TestPnlRebuildFromNinjaTraderLog:
     def day(self):
         return st._pnl_month(self.D[:7])["days"][self.D]
 
+    def test_a_restart_reads_the_missed_trades_back_out_of_the_log(self, monkeypatch):
+        """The operator closes the console most evenings. Every fill that
+        lands while this app is down used to reach the record as an
+        "unobserved fill" — the right dollars, no market, side or size,
+        because a snapshot engine that was not running has nothing to
+        attribute them with. The log was running: the first poll after
+        a restart reads it back."""
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        with st._pnl_lock:                       # as the restart finds it: no rows, a moved balance
+            st._pnl_hot(self.D[:7])[self.D]["trades"] = []
+        st._pnl_prev.clear(); st._pnl_recovered.clear()
+        now = time.time()
+        # The tail has not had its first pass yet, as at most restarts.
+        monkeypatch.setattr(st, "_nt_tail_seen", 0.0)
+        assert not st._fills_active(now)
+        st._pnl_observe(_plive(_prow("SimTEST", 91_859.96, [], realized=-259.36)), now=now)
+        st._pnl_recovery_thread.join(timeout=20)      # off the event loop, as it must be
+        assert not st._pnl_recovery_thread.is_alive()
+        rows = [t for t in self.day()["trades"] if t["account"] == "SimTEST"]
+        assert not any(t.get("unseen") for t in rows)
+        (t,) = rows
+        assert (t["symbol"], t["side"], t["qty"]) == ("NQ", "SHORT", 1)
+        assert t["entry"] == 26978.5 and t["exit"] == 26991.25
+        assert t["pnl"] == -259.36 and t["approx"] is False
+        assert t["strategy"] == "NQ-MacroZoneB"
+        assert self.D in st._pnl_recovered       # once per session per run
+
+    def test_the_log_is_read_back_only_once_a_run(self, monkeypatch):
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        st._pnl_prev.clear(); st._pnl_recovered.clear()
+        calls = []
+        real = st._pnl_rebuild_day
+        monkeypatch.setattr(st, "_pnl_rebuild_day",
+                            lambda d, **kw: (calls.append(d), real(d, **kw))[1])
+        now = time.time()
+        monkeypatch.setattr(st, "_nt_tail_seen", now)
+        for k in range(3):
+            monkeypatch.setattr(st, "_nt_tail_seen", now + k)
+            st._pnl_observe(_plive(_prow("SimTEST", 91_859.96, [], realized=-259.36)), now=now + k)
+            if st._pnl_recovery_thread is not None:
+                st._pnl_recovery_thread.join(timeout=20)
+        assert calls == [self.D]
+
+    def test_an_unseen_row_is_replaced_by_the_trade_it_stood_for(self):
+        """The settle-up's IOU and the trade the log names are the same
+        money. Kept side by side — an unseen row minted seconds ago is
+        young — the day would count it twice."""
+        now = time.time()
+        with st._pnl_lock:
+            day = st._pnl_hot(self.D[:7])[self.D]
+            day["trades"] = [{"ts": now - 3, "account": "SimTEST", "symbol": "", "side": "",
+                              "qty": 0, "strategy": "", "entry": None, "opened_ts": None,
+                              "pnl": -259.36, "approx": True, "unseen": True}]
+        st._pnl_rebuild_day(self.D, live=True)
+        rows = [t for t in self.day()["trades"] if t["account"] == "SimTEST"]
+        assert len(rows) == 1 and not rows[0].get("unseen")
+        assert rows[0]["pnl"] == -259.36 and rows[0]["symbol"] == "NQ"
+
     def test_rebuilt_day_has_exact_rows_reconciled_to_the_balance(self):
         rep = st._pnl_rebuild_day(self.D)
         assert rep["rows"] == 1 and rep["replaced"] == ["SimTEST"] and rep["kept"] == ["SimAI"]
@@ -8350,6 +8546,32 @@ class TestPnlRebuildFromNinjaTraderLog:
             st._fills_repoint_rows(self.D, [a, b])
         assert st._pnl_recent["SimTEST"][1][0] is b
         assert st._fills_last_row[("SimTEST", "NQ")][1] is b
+
+    def test_the_settle_ups_iou_minted_mid_replay_does_not_survive_the_trade(self, monkeypatch):
+        """The replay runs on a thread now, so the polls keep going while
+        it works: one of them can mint an `unseen` row for the whole
+        restart gap after the replay has read the log and before it
+        writes the day. Kept as a row cut during the replay, it would
+        stand beside the very trades it stood in for."""
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        with st._pnl_lock:
+            st._pnl_hot(self.D[:7])[self.D]["trades"] = []
+        real = st._fills_replay_line
+
+        def slow(line, S):                       # the settle-up, firing mid-replay
+            with st._pnl_lock:
+                day = st._pnl_hot(self.D[:7])[self.D]
+                if not any(t.get("unseen") for t in day["trades"]):
+                    day["trades"].append({"ts": time.time(), "account": "SimTEST", "symbol": "",
+                                          "side": "", "qty": 0, "strategy": "", "entry": None,
+                                          "opened_ts": None, "pnl": -259.36, "approx": True,
+                                          "unseen": True})
+            return real(line, S)
+        monkeypatch.setattr(st, "_fills_replay_line", slow)
+        st._pnl_rebuild_day(self.D, live=True)
+        rows = [t for t in self.day()["trades"] if t["account"] == "SimTEST"]
+        assert len(rows) == 1 and not rows[0].get("unseen")
+        assert rows[0]["pnl"] == -259.36 and rows[0]["symbol"] == "NQ"
 
     def test_two_rebuilds_do_not_run_at_once(self, monkeypatch):
         assert st._pnl_rebuild_lock.acquire(blocking=False)
