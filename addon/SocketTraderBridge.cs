@@ -61,6 +61,42 @@
 //      loop ends is evicted at once.
 //   P  A position event counts as a close on Operation.Remove too.
 //   Q  Cash / realized read in the account's own denomination.
+//
+// CHANGES 2026-12-07 [FIX-W] Feed watchdog and auto-reconnect
+//   NinjaTrader 8.1.9.1's Tradovate adapter (Self-FUNded, Tradeify) can go
+//   deaf while Control Center stays green. If Tradovate drops a websocket
+//   again within seconds of an automatic reconnect, the adapter logs
+//   TriggerTradeReconnect, never reconnects and never changes status.
+//   Seen in this machine's trace files 2026-12-03 01:38 (Tradeify, order
+//   channel, 10h46m) and 2026-12-07 05:50 (Self-FUNded, prices and orders,
+//   6h51m). Sim stops and targets cannot fire without prices, and OIF
+//   entries were filled at the frozen quote. A manual disconnect/reconnect
+//   was the only fix.
+//   The watchdog thread (STB-Watchdog) runs two independent checks:
+//     1. Trace: tails NinjaTrader's own trace file. A Tradovate websocket
+//        error that NinjaTrader has not handled (no disconnect/restart line
+//        for that connection) within TraceDeadAfter means a dead channel.
+//        Replayed against every trace file from 2026-11-06 to 2026-12-07,
+//        it flags exactly the two incidents above and nothing else.
+//     2. Canary: no NQ quote or trade for CanaryStaleAfter while CME Globex
+//        should be open and a Tradovate connection says Connected. Only a
+//        canary that has been seen trading since it was subscribed can be
+//        judged silent (first install subscribed the bare "NQ", which
+//        Tradovate rejects, and the watchdog reconnected three times for
+//        nothing, 2026-12-07 16:46-16:50). The canary is now the real
+//        front-month contract ("NQ 12-26").
+//   The remedy is the manual one, automated: disconnect and reconnect the
+//   affected connection(s). At most MaxReconnectsPerEpisode tries, at least
+//   ReconnectGrace apart. After that it only alarms until prices are seen
+//   again. The trace check has its own budget (MaxReconnectsPerEpisode per
+//   30 minutes), so a misbehaving price check can never switch it off. It
+//   never connects a connection that was not already connected.
+//   Each step goes to the Output tab and the Alerts window with a sound,
+//   and to SocketTrader as "feed" in every snapshot:
+//     "feed":{"state":"ok|waiting|reconnecting|stale|closed|disconnected|
+//             unknown|starting","ok":true,"canary":"NQ 12-26","age":0.4,
+//             "reconnects":0,"detail":"..."}
+//   A client should not open positions unless feed.ok is true.
 
 #region Using declarations
 using System;
@@ -111,6 +147,41 @@ namespace NinjaTrader.NinjaScript.AddOns
         // connection is ~2h — without this, one dead peer can wedge the
         // whole broadcast thread and starve every live client.
         private const int WriteTimeoutMs = 750;
+
+        // ---------- Feed watchdog [FIX-W] ----------
+        // See CHANGES 2026-12-07 at the top of the file.
+        // Master switch. false = no watchdog; the add-on behaves as before.
+        private static readonly bool WatchdogEnabled = true;
+        // false = detect and alarm only, never disconnect anything.
+        private static readonly bool AutoReconnect = true;
+        // Instruments whose quotes prove the feed is alive: roots of CME
+        // quarterly equity-index futures (NQ, ES, YM, RTY and their micros),
+        // turned into the front contract ("NQ" -> "NQ 12-26", rolling 8 days
+        // before the third-Friday expiry and re-checked every 30 minutes),
+        // or explicit contracts such as "NQ 03-27". A bare "NQ" is not a
+        // contract: Tradovate rejects it ("Symbol is inaccessible").
+        // NQ quotes change several times a second on Globex, so a minute of
+        // silence is never the market being quiet.
+        private const string CanaryRoots = "NQ";
+        private static readonly TimeSpan CanaryStaleAfter = TimeSpan.FromSeconds(60);
+        // A Tradovate websocket error in the trace with no disconnect or
+        // restart logged for that connection after this long = dead channel.
+        // NinjaTrader normally logs its handling in the same millisecond.
+        private static readonly TimeSpan TraceDeadAfter = TimeSpan.FromSeconds(20);
+        // After a reconnect, how long to wait for prices before trying again.
+        private static readonly TimeSpan ReconnectGrace = TimeSpan.FromSeconds(90);
+        // Reconnects per episode. Once used up, the watchdog keeps alarming
+        // but stops reconnecting until it sees prices again (for example a
+        // CME holiday halt that the weekday schedule does not know about).
+        private const int MaxReconnectsPerEpisode = 3;
+        private static readonly TimeSpan WatchdogPoll = TimeSpan.FromSeconds(2);
+        // Connections the watchdog may reconnect. Empty = every connection
+        // that uses NinjaTrader's Tradovate adapter (Self-FUNded, Tradeify,
+        // MyFundedFU). Example: new[] { "Self-FUNded" }.
+        private static readonly string[] ReconnectOnly = new string[0];
+        // Alarm sounds, from NinjaTrader's sounds folder.
+        private const string AlarmSound = "ConnectionLost.wav";
+        private const string RecoveredSound = "Connected.wav";
 
         // ---------- Authentication ----------
         // This socket streams account balances and accepts a FLATTEN
@@ -426,6 +497,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 SubscribeExistingPositions();
                 heartbeatTimer = new Timer(_ => SafeBroadcast(), null,
                     HeartbeatInterval, HeartbeatInterval);
+                StartWatchdog();            // [FIX-W]
                 // Say "listening" only when the bind succeeded: after a
                 // failed start this line used to follow the failure and
                 // read as if the port were open (2026-10-29, port held by
@@ -446,6 +518,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 terminated = true;          // [FIX-L] first: callbacks in flight bail out
                 heartbeatTimer?.Dispose();
                 StopSender();
+                StopWatchdog();             // [FIX-W] lets a reconnect in progress finish
                 UnhookAccounts();
                 UnsubscribeAllMarketData();
                 StopListener();
@@ -1382,6 +1455,1014 @@ namespace NinjaTrader.NinjaScript.AddOns
             SafeBroadcast();
         }
 
+        // ---------- Feed watchdog [FIX-W] ----------
+        private Thread watchdogThread;
+        private volatile bool watchdogRunning;
+        private readonly AutoResetEvent watchdogWake = new AutoResetEvent(false);
+        // Canary instruments: changed only under subOpLock [FIX-L], read by
+        // the watchdog thread.
+        private readonly List<Instrument> canaries = new List<Instrument>();
+        private volatile int canaryCount;
+        private volatile Instrument alarmInstrument;
+        // DateTime.UtcNow.Ticks of the last canary quote or trade. Written on
+        // NinjaTrader's market-data thread by one Interlocked store, which is
+        // all OnCanaryUpdate does.
+        private long canaryLastTickUtc;
+        // DateTime.UtcNow.Ticks when the current canary set was subscribed. A
+        // canary counts as proven (able to trade at all) only once a tick
+        // arrives after this.
+        private long canarySubscribedUtc;
+        // Published in every snapshot as "feed" (read on the sender thread).
+        private volatile string feedState = "starting";
+        private volatile string feedDetail = "";
+        private volatile string canaryName = "";
+        private volatile int feedReconnects;
+
+        private void StartWatchdog()
+        {
+            if (!WatchdogEnabled || watchdogRunning) return;
+            watchdogRunning = true;
+            watchdogThread = new Thread(WatchdogLoop) { IsBackground = true, Name = "STB-Watchdog" };
+            watchdogThread.Start();
+        }
+
+        private void StopWatchdog()
+        {
+            watchdogRunning = false;
+            try { watchdogWake.Set(); } catch { }
+            try
+            {
+                // A reconnect in progress is left to finish: stopping between
+                // its Disconnect and Connect would leave the connection down.
+                if (watchdogThread != null && watchdogThread.IsAlive && watchdogThread != Thread.CurrentThread)
+                    watchdogThread.Join(3000);
+            }
+            catch { }
+            UnsubscribeCanaries();
+        }
+
+        private static void WdLog(string msg)
+        {
+            NinjaTrader.Code.Output.Process("SocketTraderBridge watchdog: " + msg, PrintTo.OutputTab1);
+        }
+
+        // Errors that could repeat every poll are printed once per 10 minutes.
+        private readonly Dictionary<string, DateTime> wdLogMuted = new Dictionary<string, DateTime>();   // watchdog thread only
+        private void WdLogLimited(string key, string msg)
+        {
+            DateTime last;
+            var now = DateTime.UtcNow;
+            if (wdLogMuted.TryGetValue(key, out last) && now - last < TimeSpan.FromMinutes(10)) return;
+            wdLogMuted[key] = now;
+            WdLog(msg + " (repeats muted for 10 min)");
+        }
+
+        private void WatchdogLoop()
+        {
+            TraceTail tail = null;
+            try { tail = new TraceTail(Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "trace")); }
+            catch (Exception ex) { WdLog("trace folder unavailable (" + ex.Message + "), price check only"); }
+            var detector = new TraceDeadChannelDetector(TraceDeadAfter);
+            var brain = new FeedWatchdogBrain(DateTime.UtcNow, CanaryStaleAfter, ReconnectGrace,
+                                              MaxReconnectsPerEpisode, AutoReconnect);
+            DateTime lastResolve = DateTime.MinValue;
+            bool wasConnected = false, announced = false;
+
+            while (watchdogRunning && !terminated)
+            {
+                try
+                {
+                    var nowUtc = DateTime.UtcNow;
+
+                    // Canary front month: every 30 s until it resolves, then
+                    // every 30 min so a rollover is followed.
+                    if (nowUtc - lastResolve > (canaryCount == 0 ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(30)))
+                    {
+                        lastResolve = nowUtc;
+                        ResolveCanaries();
+                    }
+
+                    // The whole unread part of the trace is consumed before the
+                    // clock is advanced, so an error whose handling sits later
+                    // in the same read can never be judged dead.
+                    if (tail != null)
+                    {
+                        try { tail.Pump(detector.Observe); }
+                        catch (Exception ex) { WdLogLimited("trace", "trace read error (continuing): " + ex.Message); }
+                    }
+                    var newlyDead = detector.Advance(DateTime.Now);   // the trace is stamped in local time
+                    if (newlyDead != null)
+                        foreach (var n in newlyDead)
+                            WdLog("trace: '" + n + "' logged a Tradovate websocket error at " +
+                                  detector.Dead[n].ToString("HH:mm:ss", CultureInfo.InvariantCulture) +
+                                  " and has not reconnected since");
+
+                    var conns = CandidateConnections();
+                    var infos = new List<FeedWatchdogBrain.ConnInfo>(conns.Count);
+                    bool anyConnected = false;
+                    foreach (var c in conns)
+                    {
+                        bool up = false;
+                        string name = "";
+                        try { up = c.Status == ConnectionStatus.Connected; name = c.Options.Name ?? ""; } catch { }
+                        if (up) anyConnected = true;
+                        infos.Add(new FeedWatchdogBrain.ConnInfo(name, up));
+                    }
+                    // A connection just came up: make sure the canary is
+                    // subscribed through it (start-up order is not guaranteed).
+                    if (anyConnected && !wasConnected) ResubscribeCanaries();
+                    wasConnected = anyConnected;
+
+                    if (!announced)
+                    {
+                        announced = true;
+                        var names = new List<string>();
+                        foreach (var i in infos) names.Add(i.Name + (i.Connected ? "" : " (not connected)"));
+                        WdLog("on. Canary " + (canaryName.Length > 0 ? canaryName : CanaryRoots) +
+                              " (stale after " + (int)CanaryStaleAfter.TotalSeconds + "s), trace check " +
+                              (tail != null ? "on" : "off") + ", auto-reconnect " +
+                              (AutoReconnect ? "ON (max " + MaxReconnectsPerEpisode + " per episode)" : "OFF") +
+                              " for: " + (names.Count > 0 ? string.Join(", ", names.ToArray()) : "no Tradovate connection yet"));
+                    }
+
+                    var dead = new Dictionary<string, string>();
+                    foreach (var kv in detector.Dead)
+                        dead[kv.Key] = "'" + kv.Key + "' logged a Tradovate websocket error at " +
+                                       kv.Value.ToString("HH:mm:ss", CultureInfo.InvariantCulture) +
+                                       " and never reconnected, but NinjaTrader still shows it Connected";
+
+                    long lt = Interlocked.Read(ref canaryLastTickUtc);
+                    var lastTick = lt > 0 ? new DateTime(lt, DateTimeKind.Utc) : DateTime.MinValue;
+                    bool canaryProven = lt > 0 && lt > Interlocked.Read(ref canarySubscribedUtc);
+                    var decision = brain.Step(nowUtc, GlobexLikelyOpen(nowUtc), infos, lastTick, canaryCount,
+                                              canaryProven, canaryName, dead);
+
+                    // A dead channel on a connection that is no longer
+                    // Connected is NinjaTrader's own reconnect to handle now.
+                    foreach (var name in dead.Keys)
+                    {
+                        var ci = FeedWatchdogBrain.Find(infos, name);
+                        if (ci == null || !ci.Connected) detector.Forget(name);
+                    }
+
+                    SetFeed(decision.State, decision.Detail, brain.Attempts);
+                    foreach (var a in decision.Alarms) Alarm(a.Key, a.Value);
+
+                    if (decision.Reconnect.Count > 0)
+                    {
+                        ReconnectByName(decision.Reconnect, conns);
+                        foreach (var name in decision.Reconnect) detector.Forget(name);
+                        ResubscribeCanaries();
+                        brain.NoteReconnectFinished(DateTime.UtcNow);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WdLogLimited("loop", "error (continuing): " + ex.Message);
+                }
+                try { watchdogWake.WaitOne(WatchdogPoll); } catch { return; }
+            }
+        }
+
+        /// <summary>Connections the watchdog watches and may reconnect.</summary>
+        private static List<Connection> CandidateConnections()
+        {
+            var list = new List<Connection>();
+            lock (NinjaTrader.Cbi.Connection.Connections)
+            {
+                foreach (Connection c in NinjaTrader.Cbi.Connection.Connections)
+                {
+                    if (c == null) continue;
+                    ConnectOptions o = null;
+                    try { o = c.Options; } catch { }
+                    if (o == null) continue;
+                    string name = o.Name ?? "";
+                    if (ReconnectOnly.Length > 0)
+                    {
+                        if (Array.IndexOf(ReconnectOnly, name) < 0) continue;
+                    }
+                    else if (o.GetType().Name.IndexOf("Tradovate", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    list.Add(c);
+                }
+            }
+            return list;
+        }
+
+        private static bool IsStillUp(string name)
+        {
+            lock (NinjaTrader.Cbi.Connection.Connections)
+            {
+                foreach (Connection c in NinjaTrader.Cbi.Connection.Connections)
+                {
+                    try
+                    {
+                        if (c != null && c.Options != null && c.Options.Name == name
+                            && c.Status != ConnectionStatus.Disconnected)
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>The configured options by name, looked up as NinjaTrader's own Connect() example does.</summary>
+        private static ConnectOptions FindConnectOptions(string name)
+        {
+            try
+            {
+                lock (NinjaTrader.Core.Globals.ConnectOptions)
+                {
+                    foreach (ConnectOptions o in NinjaTrader.Core.Globals.ConnectOptions)
+                        if (o != null && o.Name == name) return o;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// Disconnect, wait until it is down, connect again: the manual fix.
+        /// Runs on the watchdog thread with none of this add-on's locks held.
+        /// </summary>
+        private void ReconnectByName(List<string> names, List<Connection> conns)
+        {
+            foreach (var name in names)
+            {
+                Connection target = null;
+                foreach (var c in conns)
+                {
+                    try { if (c.Options != null && c.Options.Name == name) { target = c; break; } } catch { }
+                }
+                ConnectOptions options = null;
+                try { options = target != null ? target.Options : null; } catch { }
+                if (target == null || options == null) continue;
+
+                WdLog("disconnecting '" + name + "'");
+                try { target.Disconnect(); }
+                catch (Exception ex) { WdLog("disconnect of '" + name + "' threw: " + ex.Message); }
+
+                var until = DateTime.UtcNow.AddSeconds(20);
+                while (DateTime.UtcNow < until && IsStillUp(name)) Thread.Sleep(250);
+                Thread.Sleep(1000);
+
+                var configured = FindConnectOptions(name) ?? options;
+                try
+                {
+                    var fresh = NinjaTrader.Cbi.Connection.Connect(configured);
+                    string st = "unknown";
+                    try { st = fresh != null ? fresh.Status.ToString() : "no connection returned"; } catch { }
+                    WdLog("reconnect of '" + name + "' requested, status now " + st);
+                }
+                catch (Exception ex)
+                {
+                    Alarm("reconnect-failed", "could not reconnect '" + name + "': " + ex.Message +
+                                              ". Connect it manually in Control Center.");
+                }
+            }
+        }
+
+        // ----- canary subscription (sender rules apply: our thread, never an NT callback [FIX-R]) -----
+        private void ResolveCanaries()
+        {
+            var want = new List<Instrument>();
+            var etToday = EasternNow(DateTime.UtcNow).Date;
+            foreach (var raw in CanaryRoots.Split(','))
+            {
+                var entry = raw.Trim().ToUpperInvariant();
+                if (entry.Length == 0) continue;
+                // "NQ" -> "NQ 12-26". A bare root is never subscribed: in
+                // NinjaTrader it is not a tradable contract.
+                string contract = entry.IndexOf(' ') > 0 ? entry : FrontQuarterly(entry, etToday);
+                Instrument inst = null;
+                if (contract != null)
+                {
+                    try { inst = Instrument.GetInstrument(contract); } catch { }
+                }
+                if (inst == null || inst.FullName == null || inst.FullName.IndexOf(' ') <= 0)
+                {
+                    WdLogLimited("canary-" + entry, "canary '" + entry + "' resolved to no contract" +
+                                 (contract != null ? " ('" + contract + "' not found)" : "") + "; price check waits");
+                    continue;
+                }
+                if (!want.Contains(inst)) want.Add(inst);
+            }
+            if (want.Count == 0) return;
+            string now = null;
+            lock (subOpLock)   // [FIX-L]
+            {
+                if (terminated) return;
+                bool same = want.Count == canaries.Count;
+                if (same)
+                    foreach (var i in want)
+                        if (!canaries.Contains(i)) { same = false; break; }
+                if (same) return;
+                foreach (var old in canaries)
+                {
+                    try { old.MarketData.Update -= OnCanaryUpdate; } catch { }
+                }
+                canaries.Clear();
+                var names = new List<string>();
+                foreach (var inst in want)
+                {
+                    try
+                    {
+                        inst.MarketData.Update += OnCanaryUpdate;
+                        canaries.Add(inst);
+                        names.Add(inst.FullName);
+                    }
+                    catch (Exception ex)
+                    {
+                        WdLog("canary subscribe failed for " + inst.FullName + ": " + ex.Message);
+                    }
+                }
+                canaryCount = canaries.Count;
+                Interlocked.Exchange(ref canarySubscribedUtc, DateTime.UtcNow.Ticks);
+                alarmInstrument = canaries.Count > 0 ? canaries[0] : null;
+                canaryName = string.Join(",", names.ToArray());
+                now = canaryName;
+            }
+            if (now != null) WdLog("canary is " + (now.Length > 0 ? now : "(none)"));
+        }
+
+        private void ResubscribeCanaries()
+        {
+            lock (subOpLock)   // [FIX-L]
+            {
+                if (terminated) return;
+                foreach (var inst in canaries)
+                {
+                    try { inst.MarketData.Update -= OnCanaryUpdate; } catch { }
+                    try { inst.MarketData.Update += OnCanaryUpdate; }
+                    catch (Exception ex) { WdLog("canary resubscribe failed for " + inst.FullName + ": " + ex.Message); }
+                }
+            }
+        }
+
+        private void UnsubscribeCanaries()
+        {
+            lock (subOpLock)
+            {
+                foreach (var inst in canaries)
+                {
+                    try { inst.MarketData.Update -= OnCanaryUpdate; } catch { }
+                }
+                canaries.Clear();
+                canaryCount = 0;
+                alarmInstrument = null;
+            }
+        }
+
+        /// <summary>Hot path, NinjaTrader's market-data thread: one store, no locks.</summary>
+        private void OnCanaryUpdate(object sender, MarketDataEventArgs e)
+        {
+            if (terminated) return;
+            var t = e.MarketDataType;
+            if (t != MarketDataType.Last && t != MarketDataType.Bid && t != MarketDataType.Ask) return;
+            Interlocked.Exchange(ref canaryLastTickUtc, DateTime.UtcNow.Ticks);
+        }
+
+        // ----- publishing and alarms -----
+        private void SetFeed(string state, string detail, int reconnects)
+        {
+            detail = detail ?? "";
+            bool changed = state != feedState || detail != feedDetail || reconnects != feedReconnects;
+            feedState = state;
+            feedDetail = detail;
+            feedReconnects = reconnects;
+            if (changed) SafeBroadcast();
+        }
+
+        private void AppendFeedJson(StringBuilder sb)
+        {
+            if (!WatchdogEnabled) return;
+            long lt = Interlocked.Read(ref canaryLastTickUtc);
+            double age = lt > 0 ? (DateTime.UtcNow - new DateTime(lt, DateTimeKind.Utc)).TotalSeconds : -1;
+            string state = feedState ?? "";
+            sb.Append(",\"feed\":{\"state\":").Append(JsonString(state));
+            sb.Append(",\"ok\":").Append(state == "ok" ? "true" : "false");
+            sb.Append(",\"canary\":").Append(JsonString(canaryName ?? ""));
+            sb.Append(",\"age\":").Append(D(Math.Round(age, 1)));
+            sb.Append(",\"reconnects\":").Append(feedReconnects.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\"detail\":").Append(JsonString(feedDetail ?? ""));
+            sb.Append('}');
+        }
+
+        /// <summary>Output tab, Alerts window and sound. Watchdog thread only.</summary>
+        private void Alarm(string id, string message)
+        {
+            WdLog(message);
+            string sound = null;
+            try
+            {
+                var p = Path.Combine(Path.Combine(NinjaTrader.Core.Globals.InstallDir, "sounds"),
+                                     id == "recovered" ? RecoveredSound : AlarmSound);
+                if (File.Exists(p)) sound = p;
+            }
+            catch { }
+            if (TryRaiseNtAlert(alarmInstrument, "STB-watchdog-" + id, "SocketTraderBridge: " + message, sound))
+                return;
+            if (sound != null)
+            {
+                try { new System.Media.SoundPlayer(sound).Play(); } catch { }
+            }
+        }
+
+        // NinjaTrader.NinjaScript.Alert.AlertCallback is bound by reflection
+        // and matched on parameter names: if a NinjaTrader update changes it,
+        // the alarm falls back to playing the sound instead of breaking the
+        // compile of every custom script.
+        private static System.Reflection.MethodInfo alertCallback;
+        private static bool alertLookupDone;
+
+        private bool TryRaiseNtAlert(Instrument inst, string id, string message, string sound)
+        {
+            try
+            {
+                if (!alertLookupDone)
+                {
+                    alertLookupDone = true;
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        Type t = null;
+                        try { t = asm.GetType("NinjaTrader.NinjaScript.Alert", false); } catch { }
+                        if (t == null) continue;
+                        foreach (var m in t.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+                            if (m.Name == "AlertCallback") { alertCallback = m; break; }
+                        if (alertCallback != null) break;
+                    }
+                }
+                if (alertCallback == null) return false;
+                var ps = alertCallback.GetParameters();
+                var args = new object[ps.Length];
+                for (int i = 0; i < ps.Length; i++)
+                {
+                    var pt = ps[i].ParameterType;
+                    var n = (ps[i].Name ?? "").ToLowerInvariant();
+                    if (pt.IsEnum) args[i] = Enum.Parse(pt, "High");
+                    else if (pt == typeof(DateTime)) args[i] = DateTime.Now;
+                    else if (pt == typeof(int)) args[i] = 0;
+                    else if (n.Contains("instrument")) args[i] = inst;
+                    else if (n.Contains("source")) args[i] = this;
+                    else if (n == "id") args[i] = id;
+                    else if (n.Contains("message")) args[i] = message;
+                    else if (n.Contains("sound")) args[i] = sound ?? "";
+                    else if (n.Contains("back")) args[i] = WpfBrush("Red");
+                    else if (n.Contains("fore")) args[i] = WpfBrush("White");
+                    else return false;
+                }
+                alertCallback.Invoke(null, args);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static object WpfBrush(string name)
+        {
+            try
+            {
+                var t = Type.GetType("System.Windows.Media.Brushes, PresentationCore, Version=4.0.0.0, " +
+                                     "Culture=neutral, PublicKeyToken=31bf3856ad364e35", false);
+                var p = t != null ? t.GetProperty(name) : null;
+                return p != null ? p.GetValue(null, null) : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// CME Globex in New York time: Sunday 18:00 to Friday 17:00, with
+        /// the 17:00-18:00 halt Monday to Thursday, plus a few minutes'
+        /// margin either side. Holidays are not known here; the
+        /// per-episode reconnect limit covers them.
+        /// </summary>
+        internal static bool GlobexLikelyOpen(DateTime utcNow)
+        {
+            if (Eastern() == null) return true;
+            var et = EasternNow(utcNow);
+            var t = et.TimeOfDay;
+            var halt = new TimeSpan(16, 58, 0);
+            var reopen = new TimeSpan(18, 5, 0);
+            switch (et.DayOfWeek)
+            {
+                case DayOfWeek.Saturday: return false;
+                case DayOfWeek.Sunday: return t >= reopen;
+                case DayOfWeek.Friday: return t < halt;
+                default: return t < halt || t >= reopen;
+            }
+        }
+
+        internal static DateTime EasternNow(DateTime utcNow)
+        {
+            var tz = Eastern();
+            var utc = DateTime.SpecifyKind(utcNow, DateTimeKind.Utc);
+            return tz != null ? TimeZoneInfo.ConvertTimeFromUtc(utc, tz) : utc.ToLocalTime();
+        }
+
+        /// <summary>
+        /// Front contract of a CME quarterly equity-index future: Mar/Jun/Sep/
+        /// Dec, expiring on the third Friday, rolled 8 days before expiry as
+        /// NinjaTrader does ("NQ", 2026-12-07 -> "NQ 12-26"; 2026-12-10 ->
+        /// "NQ 03-27").
+        /// </summary>
+        internal static string FrontQuarterly(string root, DateTime etToday)
+        {
+            var first = new DateTime(etToday.Year, etToday.Month, 1);
+            for (int k = 0; k < 6; k++)
+            {
+                var m = first.AddMonths(k);
+                if (m.Month % 3 != 0) continue;
+                var expiry = m;
+                while (expiry.DayOfWeek != DayOfWeek.Friday) expiry = expiry.AddDays(1);
+                expiry = expiry.AddDays(14);
+                if (etToday.Date < expiry.AddDays(-8))
+                    return root + " " + m.ToString("MM-yy", CultureInfo.InvariantCulture);
+            }
+            return null;
+        }
+
+        private static TimeZoneInfo eastern;
+        private static TimeZoneInfo Eastern()
+        {
+            if (eastern != null) return eastern;
+            foreach (var id in new[] { "Eastern Standard Time", "America/New_York" })
+            {
+                try { eastern = TimeZoneInfo.FindSystemTimeZoneById(id); return eastern; } catch { }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Reads NinjaTrader's current trace file from where it left off, a
+        /// few MB at a time, complete lines only. Follows the switch to a new
+        /// file (new day or NinjaTrader restart).
+        /// </summary>
+        internal sealed class TraceTail
+        {
+            private const int ChunkBytes = 4 * 1024 * 1024;
+            private readonly string dir;
+            private string file;
+            private long offset;
+
+            public TraceTail(string dir) { this.dir = dir; }
+
+            /// <summary>Feeds every complete unread line to onLine; returns how many.</summary>
+            public int Pump(Action<string> onLine)
+            {
+                string newest = Newest();
+                if (newest == null) return 0;
+                if (!string.Equals(newest, file, StringComparison.OrdinalIgnoreCase))
+                {
+                    file = newest;
+                    offset = 0;
+                }
+                int count = 0;
+                using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length < offset) offset = 0;           // replaced or truncated
+                    var buf = new byte[ChunkBytes];
+                    while (offset < fs.Length)
+                    {
+                        fs.Seek(offset, SeekOrigin.Begin);
+                        int want = (int)Math.Min(buf.Length, fs.Length - offset);
+                        int got = 0;
+                        while (got < want)
+                        {
+                            int n = fs.Read(buf, got, want - got);
+                            if (n <= 0) break;
+                            got += n;
+                        }
+                        int lastNl = -1;
+                        for (int i = got - 1; i >= 0; i--)
+                            if (buf[i] == (byte)'\n') { lastNl = i; break; }
+                        if (lastNl < 0)
+                        {
+                            if (got == buf.Length) offset += got;   // a 4 MB "line": skip it
+                            break;                                  // otherwise wait for the rest
+                        }
+                        offset += lastNl + 1;
+                        var text = Encoding.UTF8.GetString(buf, 0, lastNl + 1);
+                        foreach (var raw in text.Split('\n'))
+                        {
+                            var line = raw.TrimEnd('\r');
+                            if (line.Length == 0) continue;
+                            onLine(line);
+                            count++;
+                        }
+                    }
+                }
+                return count;
+            }
+
+            private string Newest()
+            {
+                if (!Directory.Exists(dir)) return null;
+                string best = null;
+                foreach (var f in Directory.GetFiles(dir, "trace.*.txt"))
+                    if (best == null || string.CompareOrdinal(Path.GetFileName(f), Path.GetFileName(best)) > 0)
+                        best = f;
+                return best;
+            }
+        }
+
+        /// <summary>
+        /// The 2026-12-03 / 2026-12-07 signature: a Tradovate websocket
+        /// receive error for connection X with nothing after it that shows
+        /// NinjaTrader handling it (OnDisconnect*, Start*, Connect*,
+        /// Dispose* from the adapter, or any connection status change for X).
+        /// TriggerTradeReconnect is deliberately NOT handling: it is the
+        /// line the adapter writes when it gives up.
+        /// </summary>
+        internal sealed class TraceDeadChannelDetector
+        {
+            private static readonly string[] ErrorPrefixes =
+            {
+                "Tradovate.Adapter.ReceiveWebSocketMarketDataMessage exception=",
+                "Tradovate.Adapter.ReceiveWebSocketTradeMessage exception=",
+            };
+            private static readonly string[] HandledPrefixes =
+            {
+                "Tradovate.Adapter.OnDisconnect",
+                "Tradovate.Adapter.Start",
+                "Tradovate.Adapter.Connect",
+                "Tradovate.Adapter.Dispose",
+                "Cbi.Connection.ConnectionStatusCallback",
+            };
+            private readonly TimeSpan window;
+            private readonly Dictionary<string, DateTime> suspect = new Dictionary<string, DateTime>();
+            private readonly Dictionary<string, DateTime> dead = new Dictionary<string, DateTime>();
+
+            public TraceDeadChannelDetector(TimeSpan window) { this.window = window; }
+
+            /// <summary>Connection name to the time of its unhandled error.</summary>
+            public IDictionary<string, DateTime> Dead { get { return dead; } }
+
+            // "2026-12-07 05:50:24:480 (Self-FUNded) Tradovate.Adapter...."
+            public void Observe(string line)
+            {
+                if (line == null || line.Length < 28 || line[23] != ' ' || line[24] != '(') return;
+                int close = line.IndexOf(") ", 25, StringComparison.Ordinal);
+                if (close < 0) return;
+                int restAt = close + 2;
+                bool error = StartsWithAny(line, restAt, ErrorPrefixes);
+                bool handled = !error && StartsWithAny(line, restAt, HandledPrefixes);
+                if (!error && !handled) return;
+                string name = line.Substring(25, close - 25);
+                if (handled)
+                {
+                    suspect.Remove(name);
+                    dead.Remove(name);
+                    return;
+                }
+                DateTime t;
+                if (!DateTime.TryParseExact(line.Substring(0, 23), "yyyy-MM-dd HH:mm:ss:fff",
+                                            CultureInfo.InvariantCulture, DateTimeStyles.None, out t))
+                    return;
+                if (!suspect.ContainsKey(name) && !dead.ContainsKey(name)) suspect[name] = t;
+            }
+
+            /// <summary>Moves suspects older than the window to Dead; returns the ones that moved, or null.</summary>
+            public List<string> Advance(DateTime now)
+            {
+                List<string> due = null;
+                foreach (var kv in suspect)
+                    if (now - kv.Value > window)
+                    {
+                        if (due == null) due = new List<string>();
+                        due.Add(kv.Key);
+                    }
+                if (due == null) return null;
+                foreach (var k in due)
+                {
+                    dead[k] = suspect[k];
+                    suspect.Remove(k);
+                }
+                return due;
+            }
+
+            public void Forget(string name)
+            {
+                suspect.Remove(name);
+                dead.Remove(name);
+            }
+
+            private static bool StartsWithAny(string line, int at, string[] prefixes)
+            {
+                foreach (var p in prefixes)
+                    if (string.CompareOrdinal(line, at, p, 0, p.Length) == 0) return true;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// The watchdog's decisions, free of NinjaTrader calls so they can be
+        /// tested: what state to publish, what to alarm, whom to reconnect.
+        /// Two paths with separate budgets:
+        ///   trace  - a dead Tradovate channel seen in NinjaTrader's trace
+        ///            (precise): up to maxAttempts reconnects per 30 minutes.
+        ///   canary - a proven canary gone silent (broad): up to maxAttempts
+        ///            per episode, then stand down until prices are seen.
+        /// </summary>
+        internal sealed class FeedWatchdogBrain
+        {
+            internal sealed class ConnInfo
+            {
+                public readonly string Name;
+                public readonly bool Connected;
+                public ConnInfo(string name, bool connected) { Name = name ?? ""; Connected = connected; }
+            }
+
+            internal sealed class Decision
+            {
+                public readonly List<string> Reconnect = new List<string>();
+                public readonly List<KeyValuePair<string, string>> Alarms = new List<KeyValuePair<string, string>>();
+                public string State = "ok";
+                public string Detail = "";
+            }
+
+            private static readonly TimeSpan FirstNag = TimeSpan.FromMinutes(5);
+            private static readonly TimeSpan MaxNag = TimeSpan.FromMinutes(60);
+            private static readonly TimeSpan TraceBudgetWindow = TimeSpan.FromMinutes(30);
+            private static readonly TimeSpan UnprovenWarnAfter = TimeSpan.FromMinutes(3);
+            private readonly TimeSpan staleAfter;
+            private readonly TimeSpan grace;
+            private readonly int maxAttempts;
+            private readonly bool autoReconnect;
+            private DateTime baseline;
+            private DateTime lastReconnect = DateTime.MinValue;
+            private DateTime nextNag = DateTime.MinValue;
+            private TimeSpan nagEvery = FirstNag;
+            private bool wasOpen, wasConnected, suspended, inProblem;
+            private int attempts;                                      // canary path, this episode
+            private readonly List<DateTime> traceAttempts = new List<DateTime>();
+            private readonly List<string> traceRecovering = new List<string>();
+            private DateTime unprovenSince = DateTime.MinValue;
+            private bool unprovenWarned;
+
+            public FeedWatchdogBrain(DateTime startUtc, TimeSpan staleAfter, TimeSpan grace, int maxAttempts, bool autoReconnect)
+            {
+                baseline = startUtc;
+                this.staleAfter = staleAfter;
+                this.grace = grace;
+                this.maxAttempts = maxAttempts;
+                this.autoReconnect = autoReconnect;
+            }
+
+            public int Attempts { get { return attempts; } }
+            public bool Suspended { get { return suspended; } }
+
+            public static ConnInfo Find(IList<ConnInfo> conns, string name)
+            {
+                foreach (var c in conns)
+                    if (c.Name == name) return c;
+                return null;
+            }
+
+            /// <summary>Grace is counted from when the reconnect finished, not when it was decided.</summary>
+            public void NoteReconnectFinished(DateTime nowUtc)
+            {
+                lastReconnect = nowUtc;
+                if (nowUtc > baseline) baseline = nowUtc;
+            }
+
+            public Decision Step(DateTime nowUtc, bool marketOpen, IList<ConnInfo> conns, DateTime lastTickUtc,
+                                 int canaryCount, bool canaryProven, string canaryName, IDictionary<string, string> dead)
+            {
+                var d = new Decision();
+                bool anyConnected = false;
+                foreach (var c in conns)
+                    if (c.Connected) { anyConnected = true; break; }
+                // Silence is only measured from when it could have been heard:
+                // start-up, a connection coming up, the market opening.
+                if (anyConnected && !wasConnected && nowUtc > baseline) baseline = nowUtc;
+                if (marketOpen && !wasOpen && nowUtc > baseline) baseline = nowUtc;
+                wasConnected = anyConnected;
+                wasOpen = marketOpen;
+                bool inGrace = lastReconnect != DateTime.MinValue && nowUtc - lastReconnect < grace;
+
+                // 1. Channels the trace says died, on connections NinjaTrader still calls Connected.
+                var traceTargets = new List<string>();
+                var traceReasons = new List<string>();
+                foreach (var kv in dead)
+                {
+                    var c = Find(conns, kv.Key);
+                    if (c != null && c.Connected && !traceTargets.Contains(c.Name))
+                    {
+                        traceTargets.Add(c.Name);
+                        traceReasons.Add(kv.Value);
+                    }
+                }
+
+                // 2. The canary: watched only while it should be busy, and
+                //    judged only once it has been seen trading at all.
+                bool canaryWatch = marketOpen && anyConnected && canaryCount > 0;
+                bool canaryStale = false;
+                string canaryReason = null;
+                if (canaryWatch && canaryProven)
+                {
+                    DateTime since = Max(Max(lastTickUtc, baseline), lastReconnect);
+                    if (nowUtc - since > staleAfter)
+                    {
+                        var up = new List<string>();
+                        foreach (var c in conns) if (c.Connected) up.Add(c.Name);
+                        canaryStale = true;
+                        canaryReason = "no " + canaryName + " prices for over " + (int)staleAfter.TotalSeconds +
+                                       "s while NinjaTrader shows " + string.Join(", ", up.ToArray()) + " as Connected";
+                    }
+                }
+                if (canaryWatch && !canaryProven)
+                {
+                    if (unprovenSince == DateTime.MinValue) unprovenSince = nowUtc;
+                    else if (!unprovenWarned && nowUtc - unprovenSince > UnprovenWarnAfter)
+                    {
+                        unprovenWarned = true;
+                        d.Alarms.Add(new KeyValuePair<string, string>("canary-silent",
+                            "canary " + (canaryName.Length > 0 ? canaryName : "(none)") + " has not traded since it was " +
+                            "subscribed, so the price check is off until it does (the trace check is still on). " +
+                            "Check CanaryRoots and the Log tab for a market-data subscription error."));
+                    }
+                }
+                else
+                {
+                    unprovenSince = DateTime.MinValue;
+                    if (canaryProven) unprovenWarned = false;
+                }
+
+                // Recovery after an intervention.
+                if (!canaryStale && traceTargets.Count == 0)
+                {
+                    if (attempts > 0 || suspended)
+                    {
+                        bool fresh = canaryProven && lastTickUtc > lastReconnect && nowUtc - lastTickUtc <= staleAfter;
+                        if (fresh)
+                        {
+                            d.Alarms.Add(new KeyValuePair<string, string>("recovered",
+                                "feed healthy again" + (attempts > 0 ? " after " + attempts + " automatic reconnect(s)" : "") +
+                                "; auto-reconnect re-armed"));
+                            attempts = 0;
+                            suspended = false;
+                        }
+                    }
+                    if (traceRecovering.Count > 0 && !inGrace)
+                    {
+                        bool allUp = true;
+                        foreach (var n in traceRecovering)
+                        {
+                            var c = Find(conns, n);
+                            if (c == null || !c.Connected) allUp = false;
+                        }
+                        if (allUp)
+                            d.Alarms.Add(new KeyValuePair<string, string>("recovered",
+                                string.Join(", ", traceRecovering.ToArray()) + " reconnected with no new websocket errors"));
+                        traceRecovering.Clear();
+                    }
+                }
+
+                // A stood-down price check never blocks the trace check.
+                if (canaryStale && !(suspended && traceTargets.Count > 0))
+                {
+                    var targets = new List<string>(traceTargets);
+                    foreach (var c in conns)
+                        if (c.Connected && !targets.Contains(c.Name)) targets.Add(c.Name);
+                    var reasons = new List<string>(traceReasons);
+                    reasons.Add(canaryReason);
+                    string why = string.Join("; ", reasons.ToArray());
+                    EnterProblem();
+                    if (!autoReconnect)
+                    {
+                        Nag(d, nowUtc, "FEED PROBLEM: " + why + ". Auto-reconnect is off: disconnect and reconnect manually.");
+                        d.State = "stale";
+                    }
+                    else if (suspended)
+                    {
+                        Nag(d, nowUtc, "FEED STILL DEAD after " + maxAttempts + " automatic reconnects: " + why +
+                                       ". Reconnect manually; auto-reconnect resumes once prices flow.");
+                        d.State = "stale";
+                    }
+                    else if (inGrace)
+                    {
+                        d.State = "reconnecting";      // give the last attempt time to take
+                    }
+                    else if (attempts >= maxAttempts)
+                    {
+                        suspended = true;
+                        d.Alarms.Add(new KeyValuePair<string, string>("suspended",
+                            "FEED STILL DEAD after " + attempts + " automatic reconnects: " + why +
+                            ". Auto-reconnect stopped: reconnect manually."));
+                        nextNag = nowUtc + nagEvery;
+                        d.State = "stale";
+                    }
+                    else
+                    {
+                        attempts++;
+                        Reconnect(d, nowUtc, targets);
+                        d.Alarms.Add(new KeyValuePair<string, string>("reconnect",
+                            "FEED PROBLEM: " + why + ". Reconnecting " + string.Join(", ", targets.ToArray()) +
+                            " (attempt " + attempts + " of " + maxAttempts + ")."));
+                        foreach (var t in traceTargets) if (!traceRecovering.Contains(t)) traceRecovering.Add(t);
+                    }
+                    d.Detail = why;
+                    return d;
+                }
+
+                if (traceTargets.Count > 0)
+                {
+                    string why = string.Join("; ", traceReasons.ToArray());
+                    EnterProblem();
+                    traceAttempts.RemoveAll(t => nowUtc - t > TraceBudgetWindow);
+                    if (!autoReconnect)
+                    {
+                        Nag(d, nowUtc, "DEAD CONNECTION: " + why + ". Auto-reconnect is off: disconnect and reconnect manually.");
+                        d.State = "stale";
+                    }
+                    else if (inGrace)
+                    {
+                        d.State = "reconnecting";
+                    }
+                    else if (traceAttempts.Count >= maxAttempts)
+                    {
+                        Nag(d, nowUtc, "DEAD CONNECTION again: " + why + ". " + traceAttempts.Count +
+                                       " automatic reconnects in the last 30 minutes did not hold: reconnect manually.");
+                        d.State = "stale";
+                    }
+                    else
+                    {
+                        traceAttempts.Add(nowUtc);
+                        Reconnect(d, nowUtc, traceTargets);
+                        d.Alarms.Add(new KeyValuePair<string, string>("reconnect",
+                            "DEAD CONNECTION: " + why + ". Reconnecting " + string.Join(", ", traceTargets.ToArray()) +
+                            " (" + traceAttempts.Count + " of " + maxAttempts + " allowed per 30 minutes)."));
+                        foreach (var t in traceTargets) if (!traceRecovering.Contains(t)) traceRecovering.Add(t);
+                    }
+                    d.Detail = why;
+                    return d;
+                }
+
+                inProblem = false;
+                string paused = suspended ? " (auto-reconnect paused until prices are seen)" : "";
+                if (!anyConnected)
+                {
+                    d.State = "disconnected";
+                    d.Detail = "no Tradovate connection is connected" + paused;
+                }
+                else if (!marketOpen)
+                {
+                    d.State = "closed";
+                    d.Detail = "CME Globex closed (weekend or daily halt)" + paused;
+                }
+                else if (canaryCount == 0)
+                {
+                    d.State = "unknown";
+                    d.Detail = "canary contract not resolved yet; price check off";
+                }
+                else if (!canaryProven)
+                {
+                    d.State = "unknown";
+                    d.Detail = "canary " + canaryName + " has not traded yet; price check off until it does";
+                }
+                else if (nowUtc - lastTickUtc > staleAfter)
+                {
+                    d.State = "waiting";
+                    d.Detail = "waiting for " + canaryName + " prices" + paused;
+                }
+                else
+                {
+                    d.State = "ok";
+                    d.Detail = "";
+                }
+                return d;
+            }
+
+            private void EnterProblem()
+            {
+                if (inProblem) return;
+                inProblem = true;
+                nextNag = DateTime.MinValue;
+                nagEvery = FirstNag;
+            }
+
+            private void Reconnect(Decision d, DateTime nowUtc, List<string> targets)
+            {
+                lastReconnect = nowUtc;
+                if (nowUtc > baseline) baseline = nowUtc;
+                d.Reconnect.AddRange(targets);
+                d.State = "reconnecting";
+            }
+
+            // Repeats at 5, 10, 20, 40, then every 60 minutes while the problem lasts.
+            private void Nag(Decision d, DateTime nowUtc, string message)
+            {
+                if (nowUtc < nextNag) return;
+                d.Alarms.Add(new KeyValuePair<string, string>("stale", message));
+                nextNag = nowUtc + nagEvery;
+                nagEvery = TimeSpan.FromTicks(Math.Min(nagEvery.Ticks * 2, MaxNag.Ticks));
+            }
+
+            private static DateTime Max(DateTime a, DateTime b) { return a > b ? a : b; }
+        }
+
         // ---------- JSON ----------
         private string BuildSnapshotJson()
         {
@@ -1444,6 +2525,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
                 sb.Append('}');
             }
+            AppendFeedJson(sb);             // [FIX-W] "feed": watchdog verdict
             sb.Append('}');
             return sb.ToString();
         }

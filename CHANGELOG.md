@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+Three faults from one live install, 2026-12-07/08. Each has a test built
+from that install's own NinjaTrader log lines.
+
+### A position nobody ordered, logged as "Manual"
+- **Cause.** Two strategies took opposite sides of NQ on one account.
+  The second entry went out as a plain `PLACE` and netted the first
+  flat, which cancels nothing: the first ATM's Stop1 stayed working and,
+  two minutes later, filled — opening a long nobody ordered. The opposite
+  -direction reset that prevents this only ran with `multi_strategy` on
+  and a fresh bridge book.
+- **Fix.** An opposite entry over a held position now always resets
+  (reverse, or close / prove flat / enter), on evidence from the bridge
+  book, NinjaTrader's position lines, the fills engine's open lots or an
+  entry in flight. Hand-fired orders, close-before-open accounts and a
+  publisher's own close-then-place are untouched.
+- **Naming.** Every Stop/Target is bound to the Entry it protects when
+  NinjaTrader first shows it. A position opened by a bracket fill is
+  named `<strategy> (leftover stop|target)` — at the execution line,
+  where the lot is cut, not one line later where the guard's label used
+  to arrive too late. Same on REBUILD. `Manual` now only ever means no
+  SocketTrader entry was behind the order.
+
+### Dollars on the wrong trade
+- A realized move that does not match the rows waiting for it (the
+  snapshot ran a close ahead of the log) was split between them by the
+  size of each row's estimate, which loses the sign: an ES long that
+  lost $4,041.86 was logged at +$2,391.13, and two NQ winners were short
+  by the same total. Rows cut from fills are now paid only by a move
+  their own prices account for to within a commission; otherwise they
+  keep what their fills made and the move waits for the row it belongs
+  to. Day totals were, and stay, NinjaTrader's.
+- Late money is added to a row only if the row's prices can explain the
+  result; otherwise it is recorded as an unseen fill rather than on the
+  nearest trade. A move covering a close whose line was never read is
+  netted against the rows it does cover, so only the remainder is
+  recorded unseen.
+- Two entries filling within half a second each keep their own entry
+  commission (both used to be parked on the first lot, putting the two
+  trades $2.18 out in opposite directions).
+
+### Entries into a dead data feed
+- The bridge AddOn gains a feed watchdog: a front-month canary
+  subscription plus a tail of NinjaTrader's trace for the Tradovate
+  dead-channel signature, an automatic disconnect/reconnect (bounded),
+  and a `feed` verdict in every snapshot. See `addon/README.md`.
+- New **feed gate** (`feed_gate`, on by default): while the AddOn
+  reports the feed `stale` or `reconnecting`, signal-driven entries are
+  refused and a reversal is cut down to its exit. Exits and hand-fired
+  orders always pass.
+
 ## 1.0.5 — 2026-12-02
 
 The accuracy release: the trade log and the P&L calendar agree with

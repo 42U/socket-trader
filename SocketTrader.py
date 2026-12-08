@@ -3251,6 +3251,25 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
             parts = signal_text.split(";")
             cmd = "CLOSEPOSITION"
 
+    # Feed gate: with NinjaTrader's data feed reported down, an entry would
+    # fill at a frozen quote and sit unprotected. Refused before any leg
+    # (and the round-robin draw) exists; a reversal is downgraded to a
+    # close for every account so the standing position still exits. An
+    # order the trader fires by hand is theirs to judge.
+    if cmd in ("PLACE", "REVERSEPOSITION") and not manual:
+        why = feed_down_reason()
+        if why:
+            if cmd == "PLACE":
+                _feed_gate_alert(why, "entry refused")
+                logger.info(f"FEED GATE  entry dropped  signal={signal_text}")
+                return [], [("all accounts", f"feed gate: {why}")]
+            _feed_gate_alert(why, "reversal downgraded to a close")
+            logger.info(f"FEED GATE  reversal downgraded to close  signal={signal_text}")
+            signal_text = (f"CLOSEPOSITION;{parts[1] if len(parts) >= 2 else ''};"
+                           f"{instrument};;;;;;;;;;")
+            parts = signal_text.split(";")
+            cmd = "CLOSEPOSITION"
+
     # Which account gets which canonical signal. Copy-trade accounts always
     # get the signal as-is. Round-robin accounts rotate: entries go to ONE
     # pool member; exits fan to the whole pool (only the holder's position/
@@ -3435,6 +3454,36 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
                     # accounts already do exactly this in their preempt.
                     reset_first = True
                     deferred = True
+
+        # ---- An opposite entry never NETS a standing position.
+        # Whatever the mode and whichever source can see the book: a
+        # plain PLACE against a position the account holds the other way
+        # on the same contract nets it flat and cancels nothing, so the
+        # first ATM's Stop and Target stay working with no position to
+        # protect and the first one the market touches OPENS one.
+        # Sim101 2026-12-08: NQ-MSSComp sold 1 NQ at 06:05, NQ-ChopFade's
+        # BUY went out as a plain PLACE at 06:10 and netted it, and at
+        # 06:12:25 MSSComp's leftover Stop1 bought a long nobody ordered
+        # (the same on SimXFAFK 06:18 and Sim84651238 06:36 that morning,
+        # 18 times since 2026-10-26). The multi-strategy branch above
+        # already resets — but only with multi_strategy on AND a fresh
+        # bridge book in hand. Here the same reset is taken on any
+        # evidence of the standing position: the bridge book, NinjaTrader's
+        # own position lines, the fills engine's lots, or an opening write
+        # still in flight. A close already in flight on the root (the
+        # publisher's own close-then-place pair) is left to do its work.
+        if (final_cmd == "PLACE" and not manual and not cbo and not reset_first):
+            inst = meta["instrument"] or (final_parts[2] if len(final_parts) >= 3 else "")
+            act = (meta["action"] or "").strip().upper()
+            side = 1 if act == "BUY" else -1 if act == "SELL" else 0
+            if inst and side and not _close_pending(account, inst):
+                held, seen_by = _opposite_position_held(account, inst, side)
+                if held:
+                    reset_first = True
+                    deferred = True
+                    note = f"opposite entry over {held:+d} held ({seen_by}) — reset first"
+                    logger.info(f"RESET PLANNED  account={account}  {inst}  {note}")
+                    meta["note"] = f"{meta['note']}; {note}" if meta["note"] else note
 
         if meta["note"]:
             logger.info(f"LEG NOTE  account={account}  {meta['note']}  signal={canonical}")
@@ -3636,6 +3685,11 @@ def _leg_blocked(account: str, manual: bool = False, role: str | None = None) ->
             return f"role changed ({role or 'unmanaged'} → {now_role or 'unmanaged'}) since the signal"
     if is_prop_account(account) and _prop_entry_blocked_now(account):
         return "prop entry cutoff (flat-by-close window)"
+    if not manual:
+        # The feed can die between the signal and a deferred leg's write.
+        why = feed_down_reason()
+        if why:
+            return f"feed gate: {why}"
     return None
 
 
@@ -4083,6 +4137,95 @@ BRIDGE_BOOK_FRESH_S = 10.0   # 2× the AddOn heartbeat: one late line survives
 _bridge_book: dict | None = None   # {"ts": ..., "accounts": {name: {"cash", "positions"}}}
 
 
+# ---------- Feed gate ----------
+# NinjaTrader 8.1.9.1's Tradovate adapter can go deaf while Control Center
+# stays green: no prices, no order updates, status still "Connected"
+# (Self-FUNded, 2026-12-07 05:50-12:42 ET). Stops and targets on sim
+# accounts cannot fire without prices, and every entry written in those
+# seven hours filled at the frozen quote: NQ sold at 26805.75 at 09:10,
+# 12:00, 12:20 and 12:30 while the market traded 390 points lower, and the
+# trade log booked +$79,978.61 that never happened.
+#
+# The AddOn now watches for exactly that (a canary contract gone silent,
+# or NinjaTrader's own trace showing a websocket it never reconnected) and
+# says so in every snapshot line:
+#   "feed": {"state": "ok|waiting|reconnecting|stale|closed|disconnected|
+#            unknown|starting", "ok": true, "age": 0.4, "detail": "..."}
+# While it reports the feed DOWN — "stale" or "reconnecting", the two
+# states that mean prices are known not to be arriving — signal-driven
+# entries are refused. Exits always pass, and so does an order the trader
+# fires by hand. Every other state is no verdict (the market is closed,
+# the canary has not traded yet, an AddOn without the watchdog) and gates
+# nothing: an entry is only ever refused on positive evidence.
+FEED_GATE_KEY = "feed_gate"        # config: "on" (default) | "off"
+FEED_FRESH_S = 15.0                # 3x the AddOn heartbeat: an older verdict is no verdict
+FEED_DOWN_STATES = frozenset({"stale", "reconnecting"})
+_bridge_feed: dict | None = None   # {"ts", "state", "detail", "age"} from the newest bridge line
+_feed_gate_logged = 0.0            # last time a refusal was written to the log (rate limit)
+
+
+def _bridge_ingest_feed(obj) -> None:
+    """Keep the AddOn's feed verdict from one bridge line (live_bridge_task).
+    A snapshot line without one — an older AddOn — clears it: no verdict.
+    A line that is not a snapshot (the ack to a command) says nothing
+    about the feed either way and leaves the last verdict standing, or a
+    command sent during an outage would open the gate until the next
+    heartbeat."""
+    global _bridge_feed
+    if not isinstance(obj, dict):
+        return
+    if "feed" not in obj:
+        if "accounts" in obj:
+            _bridge_feed = None
+        return
+    feed = obj["feed"]
+    if not isinstance(feed, dict):
+        _bridge_feed = None
+        return
+    try:
+        age = float(feed.get("age"))
+    except (TypeError, ValueError):
+        age = -1.0
+    _bridge_feed = {"ts": time.time(),
+                    "state": str(feed.get("state") or "").strip().lower(),
+                    "detail": str(feed.get("detail") or "").strip(),
+                    "age": age if math.isfinite(age) else -1.0}
+
+
+def feed_gate_on() -> bool:
+    return str(config_get(FEED_GATE_KEY, "on") or "on").strip().lower() != "off"
+
+
+def feed_down_reason(now: float | None = None) -> str | None:
+    """Why a signal-driven entry must not be written right now — the AddOn
+    reports NinjaTrader's data feed down — or None. Only a FRESH verdict
+    from a bridge that is connected counts; silence gates nothing."""
+    feed = _bridge_feed
+    if not feed or not feed_gate_on():
+        return None
+    if not (live_bridge_enabled and _live_bridge_connected):
+        return None
+    now = time.time() if now is None else now
+    if now - feed["ts"] > FEED_FRESH_S or feed["state"] not in FEED_DOWN_STATES:
+        return None
+    what = ("NinjaTrader's data feed is down" if feed["state"] == "stale"
+            else "NinjaTrader's data feed is being reconnected")
+    return f"{what} ({feed['detail']})" if feed["detail"] else what
+
+
+def _feed_gate_alert(why: str, what: str) -> None:
+    """Say a refusal out loud: red on the dashboard every time, one log
+    line per 30 s (a burst of signals during an outage is one event)."""
+    global _feed_gate_logged
+    _dash_set_alert(
+        Fore.RED + Style.BRIGHT + f"  ⛔  FEED DOWN — {what}: {why}" + Style.RESET_ALL,
+        sticky=True)
+    now = time.time()
+    if now - _feed_gate_logged >= 30.0:
+        _feed_gate_logged = now
+        logger.warning(f"FEED GATE  {what}  reason={why}")
+
+
 def _bridge_ingest_book(accts: list):
     """Cache one bridge line as the live book (fed by live_bridge_task).
 
@@ -4323,6 +4466,49 @@ def _account_root_exposure(account: str, instrument: str) -> dict | None:
         if acct == account and _alias_root(inst).upper() == root:
             inflight += qty
     return {"shown": shown, "inflight": inflight, "twin": twin}
+
+
+def _opposite_position_held(account: str, instrument: str, side: int) -> tuple[int, str]:
+    """Does (account, root) hold — or is it about to hold — a position on
+    the OTHER side of an entry going `side` (+1 buy, -1 sell)? Returns
+    (signed quantity held, which source showed it), or (0, "") when no
+    source shows one.
+
+    Asked of every source that can see the book, most direct first, and
+    the first one with an opinion answers: the live bridge book (what
+    NinjaTrader shows now, or an opening write still in flight), then
+    NinjaTrader's own position lines while its log is being read, then
+    the fills engine's lots, then this process's own in-flight opens. A
+    source that is not in view has no opinion; one that shows the root
+    flat or held the same way says "nothing opposite" and ends the search
+    — a stale lot must not overrule a live book that shows flat."""
+    root = _alias_root(instrument).upper()
+    if not root or not side:
+        return 0, ""
+
+    def verdict(qty: int, source: str) -> tuple[int, str]:
+        return (qty, source) if qty and (qty > 0) != (side > 0) else (0, "")
+
+    exp = _account_root_exposure(account, instrument)
+    if exp is not None:
+        return verdict(exp["shown"] if exp["shown"] else exp["inflight"], "bridge book")
+    if _nt_tail_alive():
+        key = (account, root)
+        pos = _nt_positions.get(key)
+        if pos is not None:
+            return verdict(int(pos[0]), "NinjaTrader's log")
+        lots = _fills_net(key)
+        if lots:
+            return verdict(lots, "open lots")
+        if key in _nt_position_seen:
+            # NinjaTrader's last word on this root was a Remove: flat,
+            # unless an opening write has gone out since.
+            inflight = sum(q for a, i, q in _inflight_open_rows()
+                           if a == account and _alias_root(i).upper() == root)
+            return verdict(inflight, "an entry in flight")
+    inflight = sum(q for a, i, q in _inflight_open_rows()
+                   if a == account and _alias_root(i).upper() == root)
+    return verdict(inflight, "an entry in flight")
 
 
 def _smart_close_decision(account: str, instrument: str,
@@ -11623,6 +11809,8 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         _fills_bind_order(o["acct"], o["oid"], o["instr"], o["action"], int(o["qty"]),
                           _nt_log_stamp_ms(line) or now)
     if o:
+        _fills_bind_bracket(o["acct"], o["oid"], o["name"], o["action"], o["instr"],
+                            _nt_log_stamp_ms(line) or now)
         book = _nt_orders.setdefault((o["acct"], _alias_root(o["instr"]).upper()), {})
         book[o["oid"]] = (o["name"], o["state"], _nt_log_stamp_ms(line) or now, int(o["qty"]), o["action"])
         if len(book) > 48:
@@ -12513,6 +12701,7 @@ async def live_bridge_task():
                 except (ValueError, json.JSONDecodeError):
                     continue
                 _live_bridge_last_data_ts = time.time()
+                _bridge_ingest_feed(obj)
                 accts = obj.get("accounts") if isinstance(obj, dict) else None
                 if not accts:
                     continue
@@ -15413,10 +15602,19 @@ def _pnl_settle_late(account: str, amount: float, date: str,
     if not rows:
         return _pnl_unseen_row(account, amount, date, trades, ts, shape)
     total = sum(abs(r.get("qty") or 0) for r in rows)
-    for r in rows:
-        share = (amount if len(rows) == 1 else
-                 amount * (abs(r.get("qty") or 0)) / total if total else
-                 amount / len(rows))
+    shares = [(amount if len(rows) == 1 else
+               amount * (abs(r.get("qty") or 0)) / total if total else
+               amount / len(rows)) for r in rows]
+    # A row cut from its own fills is only ever adjusted by what a
+    # commission could be. Money its prices cannot explain is not that
+    # trade's, however recently it closed: giving it to the last row is
+    # how a trade came to read thousands away from its own entry and exit
+    # (the same reason _fills_rows_for_pool refuses a move that does not
+    # fit). It is recorded as what it is — dollars no fill accounts for.
+    if any(not _fills_row_can_take(r, float(r.get("pnl") or 0.0) + share)
+           for r, share in zip(rows, shares)):
+        return _pnl_unseen_row(account, amount, date, trades, ts, shape)
+    for r, share in zip(rows, shares):
         r["pnl"] = round(r["pnl"] + share, 2)
         r["late"] = True
     return True
@@ -15863,6 +16061,16 @@ def _fills_net(key: tuple[str, str]) -> int:
 _fills_oif_pending: dict[tuple[str, str], list[dict]] = {}   # (account, ROOT) -> [{ts, side, qty, label, role}]
 _fills_oid_label: "OrderedDict[tuple[str, str], tuple[str, str]]" = OrderedDict()
 FILLS_OIF_BIND_S = 15.0        # the Entry for a file is submitted within this of the file
+# Which entry each ATM bracket order belongs to. NinjaTrader submits an
+# ATM's Stop and Target the instant its Entry fills, so the first line a
+# bracket order appears on is bound to the Entry on that account and root
+# that filled just before it, the other way round. Kept so a bracket that
+# outlives its position can be named when it fires (see _fills_orphan_label).
+_fills_bracket_owner: "OrderedDict[tuple[str, str], str]" = OrderedDict()            # (account, bracket order id) -> strategy
+_fills_bracket_claims: "OrderedDict[tuple[str, str, str], str]" = OrderedDict()      # (account, entry order id, bracket name) -> bracket order id
+FILLS_BRACKET_BIND_S = 5.0     # an ATM's brackets are submitted within this of its Entry filling
+ORPHAN_BRACKET_LABEL = "orphan ATM bracket"   # a bracket nobody can name opened the position
+ORPHAN_CLOSE_LABEL = "orphan close fill"      # a Close that over-covered opened it
 
 
 class _FillsState:
@@ -15876,6 +16084,7 @@ class _FillsState:
             self.lots, self.wait, self.entries = _fills_lots, _fills_wait, _fills_entries
             self.comm, self.seen, self.last_row = _fills_comm, _fills_seen_xids, _fills_last_row
             self.oif_pending, self.oid_label = _fills_oif_pending, _fills_oid_label
+            self.bracket_owner, self.bracket_claims = _fills_bracket_owner, _fills_bracket_claims
             self.orders, self.meta, self.recent = _nt_orders, _pnl_open_meta, _pnl_recent
             self.sink: list | None = None          # rows go to the record
             self.accounts: set[str] | None = None  # target_accounts() decides
@@ -15883,6 +16092,7 @@ class _FillsState:
             self.lots, self.wait, self.entries, self.comm = {}, {}, {}, {}
             self.seen, self.last_row = OrderedDict(), {}
             self.oif_pending, self.oid_label = {}, OrderedDict()
+            self.bracket_owner, self.bracket_claims = OrderedDict(), OrderedDict()
             self.orders, self.meta, self.recent = {}, {}, {}
             self.sink = []
             self.accounts = set()
@@ -15945,6 +16155,93 @@ def _fills_bind_order(account: str, oid: str, instr: str, action: str, qty: int,
             break
     while len(S.oid_label) > 1024:
         S.oid_label.popitem(last=False)
+
+
+def _fills_bracket_kind(name: str) -> str:
+    """"stop" / "target" for an ATM bracket order's name, "" for any other."""
+    if _nt_is_stop_name(name or ""):
+        return "stop"
+    return "target" if (name or "").lower().startswith("target") else ""
+
+
+def _fills_bind_bracket(account: str, oid: str, name: str, action: str, instr: str,
+                        stamp: float, state: "_FillsState | None" = None) -> None:
+    """First sight of an ATM Stop/Target order: remember which Entry it
+    protects — the Entry on (account, root) that filled within
+    FILLS_BRACKET_BIND_S before it and goes the other way. Two entries that
+    fill back to back get their brackets in the order they filled, so each
+    Entry is claimed once per bracket name. Bound once; a bracket first
+    seen long after its entry (this app started mid-position) has no owner
+    and is named ORPHAN_BRACKET_LABEL if it ever opens a position."""
+    S = _fills_state(state)
+    if not oid or not _fills_bracket_kind(name) or (account, oid) in S.bracket_owner:
+        return
+    act = (action or "").strip().lower()
+    exits = 1 if act.startswith("sell") else -1 if act.startswith("buy") else 0   # a Sell stop exits a long
+    book = S.orders.get((account, _alias_root(instr).upper())) or {}
+    best: tuple[float, str] | None = None
+    for eoid, rec in list(book.items()):
+        ename, estate, estamp, eaction = rec[0], rec[1], rec[2], rec[4]
+        if not ename.startswith("Entry") or estate not in ("Filled", "Partially filled"):
+            continue
+        if not 0 <= stamp - estamp <= FILLS_BRACKET_BIND_S:
+            continue
+        ea = (eaction or "").strip().lower()
+        eside = 1 if ea.startswith("buy") else -1 if ea.startswith("sell") else 0
+        if exits and eside and eside != exits:
+            continue
+        if (account, eoid, name) in S.bracket_claims:
+            continue
+        if best is None or estamp < best[0]:
+            best = (estamp, eoid)
+    owner = ""
+    if best is not None:
+        S.bracket_claims[(account, best[1], name)] = oid
+        owner = (S.oid_label.get((account, best[1])) or ("", ""))[0]
+    S.bracket_owner[(account, oid)] = owner
+    while len(S.bracket_owner) > 1024:
+        S.bracket_owner.popitem(last=False)
+    while len(S.bracket_claims) > 1024:
+        S.bracket_claims.popitem(last=False)
+
+
+def _fills_orphan_label(account: str, root: str, oid: str, stamp: float,
+                        state: "_FillsState | None" = None) -> str:
+    """The name for lots a fill is OPENING when the order that filled is
+    not an entry at all, or "" when it is one (or cannot be told).
+
+    An ATM Stop or Target exists to close its own position. When that
+    position left some other way with the bracket still working — an
+    opposite entry on the same account and contract netted it flat, which
+    cancels nothing — the bracket fires later and opens a position on a
+    flat account. Nothing staged that fill, so the lot used to be cut with
+    no name and the trade log showed "Manual" for a position nobody placed
+    (Sim101 2026-12-08 06:12:25: NQ-MSSComp's Stop1, left behind when
+    NQ-ChopFade's entry netted the short at 06:10, opened a long). The
+    bracket guard stages its "orphan" label only at the position line,
+    which NinjaTrader writes AFTER the execution line this engine cuts
+    lots from, so the label never reached the lot. It is decided here
+    instead, from the order's own name, and names the strategy whose
+    bracket it was.
+
+    A Close that over-covers is the same shape — unless it is the far side
+    of a REVERSEPOSITION (an Entry filled on the root moments before),
+    which is a real entry; the caller asks about a Close only when no
+    label was staged for the position that follows."""
+    S = _fills_state(state)
+    book = S.orders.get((account, root)) or {}
+    rec = book.get(oid) if oid else None
+    name = (rec[0] if rec else "") or ""
+    kind = _fills_bracket_kind(name)
+    if kind:
+        owner = S.bracket_owner.get((account, oid)) or ""
+        return f"{owner} (leftover {kind})" if owner else ORPHAN_BRACKET_LABEL
+    if name.lower().startswith("close"):
+        reversal = any(r[0].startswith("Entry") and r[1] in ("Filled", "Partially filled")
+                       and 0 <= stamp - r[2] <= 5.0 for r in list(book.values()))
+        if not reversal:
+            return ORPHAN_CLOSE_LABEL
+    return ""
 
 
 def _fills_label(account: str, root: str, side: int, stamp: float,
@@ -16059,8 +16356,15 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
         if pieces:
             rows.append(_fills_cut_row(account, root, instrument, pieces, price, oid, stamp, S))
     if remaining:
-        # Opening (or the far side of a reversal).
-        label, role = _fills_label(account, root, direction, stamp, oid, lots, S)
+        # Opening (or the far side of a reversal) — or a bracket or a
+        # Close doing what it was never meant to: opening a position.
+        filled_by = ((S.orders.get(key) or {}).get(oid) or ("",))[0] if oid else ""
+        if _fills_bracket_kind(filled_by):
+            label, role = _fills_orphan_label(account, root, oid, stamp, S), ""
+        else:
+            label, role = _fills_label(account, root, direction, stamp, oid, lots, S)
+            if not label:
+                label = _fills_orphan_label(account, root, oid, stamp, S)
         lots.append({"qty": remaining * direction, "price": price, "ts": stamp,
                      "strategy": label, "role": role, "cost": 0.0, "oid": oid})
         S.entries.setdefault(account, []).append((stamp, root, remaining))
@@ -16209,6 +16513,7 @@ FILLS_MAX_COMM_PER_SIDE = 10.0   # $/contract/side: a realized dip above this is
 FILLS_PARK_HOLD_S = 2.5          # a commission-sized dip waits this long for an exit row before it is parked
 FILLS_POOL_HOLD_S = 3.0          # realized covering more than the rows waiting waits this long for the rest
 FILLS_LATE_COST_AGE_S = 120.0    # a lot entered longer ago than this is not what a stray fee paid for
+FILLS_ROW_WAIT_S = 60.0          # a row priced from its fills waits this long for NinjaTrader's dollars
 _fills_money: dict[str, list[tuple[float, float]]] = {}   # account -> (ts, $) realized moves with nothing to take them yet
 
 
@@ -16217,7 +16522,8 @@ def _fills_in_flight(account: str, ts: float) -> bool:
     settle-up must not read the gap between them as P&L nobody saw."""
     if any(ts - t <= FILLS_MONEY_WINDOW_S for t, _ in _fills_money.get(account) or []):
         return True
-    if any(ts - t <= FILLS_MONEY_WINDOW_S for t, _ in _fills_wait.get(account) or []):
+    if any(ts - t <= (FILLS_ROW_WAIT_S if r.get("gross") is not None else FILLS_MONEY_WINDOW_S)
+           for t, r in _fills_wait.get(account) or []):
         return True
     return any(ts - t <= FILLS_ENTRY_COMM_WINDOW_S
                for t, _, _ in _fills_entries.get(account) or [])
@@ -16288,6 +16594,136 @@ def _fills_park_late_cost(account: str, amount: float, ts: float) -> bool:
         lot["cost"] = round(float(lot.get("cost") or 0.0) + share, 4)
     _fills_dirty = True
     return True
+
+
+def _fills_lot_for_entry(account: str, root: str, t: float, used: set[int]) -> dict | None:
+    """The open lot an entry at `t` created: the one stamped closest to it
+    (within half a second) that no other entry of this pass has claimed.
+
+    First-within-half-a-second was not enough: two strategies entering the
+    same contract 0.47 s apart (Sim101 2026-12-03, NQ-QuickRev 05:05:00.696
+    and NQ-Sides 05:05:01.167) both matched the FIRST lot, so QuickRev's
+    row paid both entry commissions (−$226.54 for a −$224.36 trade) and
+    Sides' paid none (+$212.82 for +$210.64)."""
+    best = None
+    for lot in _fills_lots.get((account, root)) or []:
+        if id(lot) in used:
+            continue
+        gap = abs(float(lot.get("ts") or 0.0) - t)
+        if gap < 0.5 and (best is None or gap < best[0]):
+            best = (gap, lot)
+    if best is None:
+        return None
+    used.add(id(best[1]))
+    return best[1]
+
+
+def _fills_fit(account: str, rows: list[dict], pool: float) -> float | None:
+    """Can `pool` — a move in NinjaTrader's realized — be what THESE rows'
+    exits made? Their fills say exactly what they grossed; realized is
+    that less the exit commissions. So the pool fits when it sits below
+    the rows' gross by no more than a commission could be. Returns how far
+    the implied commission is from the learned rate (smaller is a better
+    match), or None when the pool is not these rows' money."""
+    gross, qty, expect = 0.0, 0, 0.0
+    for r in rows:
+        g = r.get("gross")
+        if g is None:
+            return None
+        q = abs(int(r.get("qty") or 0)) or 1
+        gross += float(g)
+        qty += q
+        expect += (_fills_comm.get((account, r.get("symbol"))) or 0.0) * q
+    comm = round(gross - pool, 2)
+    if not -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * qty:
+        return None
+    return abs(comm - expect)
+
+
+def _fills_rows_for_pool(account: str, waiting: list[tuple[float, dict]],
+                         pool: float, ts: float) -> list[dict] | None:
+    """Which of the rows still waiting for their dollars this realized
+    move pays — or None when it pays none of them.
+
+    A row's dollars are its own fills' dollars. The move is offered to the
+    rows only as a whole and only where it FITS them (_fills_fit): to
+    every row cut inside the money window first (the ordinary case: one
+    close, one move), then to every row waiting, then to whichever subset
+    it matches best. What fits nothing is not shared out — the rows keep
+    the P&L their own prices give, and the money waits for the row it
+    belongs to.
+
+    This replaces splitting a move that did not match by each row's
+    absolute estimate, which gave a loser a winner's dollars whenever the
+    snapshot and the log were out of step: Sim101 2026-12-07 12:42, an ES
+    long that lost $4,041.86 was booked at +$2,391.13 and two NQ shorts
+    that made $7,850.64 and $7,755.64 at $4,646.43 and $4,590.18, because
+    the move covered a fourth close whose row had not been cut yet."""
+    rows = [r for _, r in waiting]
+    if not rows or any(r.get("gross") is None for r in rows):
+        return None
+    young = [r for t, r in waiting if ts - t <= FILLS_MONEY_WINDOW_S]
+    for group in (young, rows):
+        if group and _fills_fit(account, group, pool) is not None:
+            return group
+    best: tuple[float, int, list[dict]] | None = None
+    recent = rows[-12:]                      # 4,095 subsets at most
+    for mask in range(1, 1 << len(recent)):
+        group = [r for i, r in enumerate(recent) if mask >> i & 1]
+        off = _fills_fit(account, group, pool)
+        if off is None:
+            continue
+        rank = (round(off, 2), -len(group))
+        if best is None or rank < (best[0], best[1]):
+            best = (rank[0], rank[1], group)
+    return best[2] if best else None
+
+
+def _fills_net_stale(account: str, stale: float) -> float:
+    """Money that waited out its window without fitting the rows waiting:
+    take out of it what those rows' own fills say they were paid, and
+    return the rest.
+
+    A move that is a waiting row's dollars PLUS another close's — one
+    whose exit line the tail never read — fits nothing, so nothing took
+    it. The row has kept the P&L its own prices give, which is right, and
+    that much of the move is accounted for; only the remainder is money
+    with no fill behind it, and only the remainder goes on to be recorded
+    as such. Without this the whole move was recorded unseen and the
+    settle-up then booked the row's own dollars against it a second time.
+
+    Taken out only where it EXPLAINS the move (the remainder is smaller
+    than the move): an entry's late commission is not netted against a
+    winner still waiting for its dollars. The rows it is taken from stop
+    waiting — their dollars have arrived, inside this move."""
+    unpaid = [r for _, r in _fills_wait.get(account) or [] if r.get("gross") is not None][-12:]
+    best: tuple[float, list[dict]] | None = None
+    for mask in range(1, 1 << len(unpaid)):
+        group = [r for i, r in enumerate(unpaid) if mask >> i & 1]
+        owed = sum(float(r.get("pnl") or 0.0) - float(r.get("cost") or 0.0) for r in group)
+        rest = round(stale - owed, 2)
+        if abs(rest) < abs(stale) and (best is None or abs(rest) < abs(best[0])):
+            best = (rest, group)
+    if best is None:
+        return stale
+    _fills_wait[account] = [(t, r) for t, r in _fills_wait.get(account) or []
+                            if not any(r is g for g in best[1])]
+    for key, (_, r0) in list(_fills_last_row.items()):
+        if any(r0 is g for g in best[1]):
+            _fills_last_row.pop(key, None)
+    return best[0]
+
+
+def _fills_row_can_take(row: dict, pnl: float) -> bool:
+    """May a row priced from its own fills read `pnl`? Only what its
+    prices allow: its gross, less at most both sides' commission. A row
+    with no price-based gross (a position adopted at a restart, a market
+    with no point value) has nothing to be held to."""
+    g = row.get("gross")
+    if g is None or not row.get("fills"):
+        return True
+    qty = abs(int(row.get("qty") or 0)) or 1
+    return float(g) - FILLS_MAX_COMM_PER_SIDE * 2 * qty - 1.0 <= pnl <= float(g) + 1.0
 
 
 def _fills_pool_overshoots(account: str, rows: list[dict], pool: float) -> bool:
@@ -16385,8 +16821,12 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
     if not pend:
         _fills_money.pop(account, None)
         return False
-    waiting = [(t, r) for t, r in _fills_wait.get(account) or [] if ts - t <= FILLS_MONEY_WINDOW_S]
-    _fills_wait[account] = waiting
+    # A row priced from its fills waits FILLS_ROW_WAIT_S for its dollars;
+    # one with nothing to compare against (no gross) only the money window.
+    held = [(t, r) for t, r in _fills_wait.get(account) or []
+            if ts - t <= (FILLS_ROW_WAIT_S if r.get("gross") is not None else FILLS_MONEY_WINDOW_S)]
+    _fills_wait[account] = held
+    waiting = [(t, r) for t, r in held if ts - t <= FILLS_MONEY_WINDOW_S]
     opened = [(t, root, q) for t, root, q in _fills_entries.get(account) or []
               if ts - t <= FILLS_ENTRY_COMM_WINDOW_S]
     dreal = round(sum(d for _, d in pend), 2)
@@ -16401,7 +16841,63 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # row. Hold the money a poll so the rest of the order joins first.
         _fills_money[account] = pend[-16:]
         return False
-    if waiting:
+    priced = bool(held) and all(r.get("gross") is not None for _, r in held)
+    if priced:
+        # Every row waiting was cut from its own fills, so its dollars are
+        # known to within a commission: the move is matched to the rows it
+        # FITS and to no others (_fills_rows_for_pool).
+        pool = dreal
+        park: list[tuple[dict, float]] = []
+        used: set[int] = set()
+        for t, root, q in opened:
+            rate = _fills_comm.get((account, root))
+            lot = _fills_lot_for_entry(account, root, t, used)
+            if lot is not None and rate:
+                pool += rate * q
+                park.append((lot, rate * q))
+        if (age < FILLS_POOL_HOLD_S and any(k[0] == account for k in _fills_mismatch)):
+            # The lots still hold a position the snapshot has let go: an
+            # exit the tail has not read yet. Its row is a pass away.
+            _fills_money[account] = pend[-16:]
+            return False
+        if park and abs(pool) < 0.01:
+            # The whole move is what the entries in this window cost, at
+            # the rate already learned: nothing in it for a row. (A scratch
+            # trade still waiting would "fit" a zero pool — and be paid
+            # nothing.) Left to the commission path below.
+            chosen = None
+        else:
+            chosen = _fills_rows_for_pool(account, held, pool, ts)
+            if chosen is None and park:
+                # Not with the entries' commissions taken out — as it stands?
+                chosen = _fills_rows_for_pool(account, held, dreal, ts)
+                if chosen is not None:
+                    pool, park = dreal, []
+        if chosen is not None:
+            _fills_money.pop(account, None)
+            for lot, amount in park:
+                lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
+            if len(chosen) == 1:
+                r = chosen[0]
+                r["pnl"] = round(pool + float(r.get("cost") or 0.0), 2)
+                r["approx"] = False
+            else:
+                _fills_split_by_fills(account, chosen, pool)
+            # A row holding NinjaTrader's dollars is closed to later
+            # partials of its order (see the same step below).
+            for key, (_, r0) in list(_fills_last_row.items()):
+                if any(r0 is r for r in chosen):
+                    _fills_last_row.pop(key, None)
+            _fills_wait[account] = [(t, r) for t, r in held if not any(r is c for c in chosen)]
+            if park:
+                _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in opened]
+            _pnl_dirty = True
+            _fills_dirty = True
+            return True
+        # The move pays none of the rows waiting. They keep what their own
+        # fills made; the money is an entry's commission, or belongs to a
+        # row not cut yet, and takes the paths below.
+    elif waiting:
         # An entry in the same window whose lots are STILL open paid its
         # commission out of this delta too: take the known rate back out
         # and park it on that lot, so the rows share only what the exits
@@ -16409,11 +16905,11 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # one-second stop-out) is part of a row here, and its commission
         # belongs in that row.
         pool = dreal
-        park: list[tuple[dict, float]] = []
+        park = []
+        used = set()
         for t, root, q in opened:
             rate = _fills_comm.get((account, root))
-            lot = next((l for l in _fills_lots.get((account, root)) or []
-                        if abs(l["ts"] - t) < 0.5), None)
+            lot = _fills_lot_for_entry(account, root, t, used)
             if lot is not None and rate:
                 pool += rate * q
                 park.append((lot, rate * q))
@@ -16437,6 +16933,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             r["pnl"] = round(pool + float(r.get("cost") or 0.0), 2)
             r["approx"] = False
         elif not _fills_split_by_fills(account, rows, pool):
+            # Reached only with a row that has no price-based gross (a
+            # position adopted at a restart): nothing to hold the split to.
             weights = [abs(float(r.get("pnl") or 0.0)) or float(r.get("qty") or 1) for r in rows]
             total = sum(weights) or 1.0
             for r, w in zip(rows, weights):
@@ -16479,12 +16977,12 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # too big to be a commission is a loss whose row is still on its
         # way (or an entry's commission plus that loss), and waits below.
         _fills_money.pop(account, None)
+        used_lots: set[int] = set()
         for t, root, q in parkable:
             share = dreal * q / total_q
-            for lot in _fills_lots.get((account, root)) or []:
-                if abs(lot["ts"] - t) < 0.5:
-                    lot["cost"] = round(float(lot.get("cost") or 0.0) + share, 4)
-                    break
+            lot = _fills_lot_for_entry(account, root, t, used_lots)
+            if lot is not None:
+                lot["cost"] = round(float(lot.get("cost") or 0.0) + share, 4)
             per = abs(share) / q
             if 0 < per <= FILLS_MAX_COMM_PER_SIDE:
                 old = _fills_comm.get((account, root))
@@ -16500,6 +16998,13 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         _fills_money[account] = keep[-16:]
     else:
         _fills_money.pop(account, None)
+    if abs(stale) < 0.005:
+        return False
+    if _fills_park_late_cost(account, stale, ts):
+        return False
+    # Not an entry's late commission. Whatever part of it the rows still
+    # waiting account for is theirs already; only the rest goes on.
+    stale = _fills_net_stale(account, stale)
     if abs(stale) < 0.005:
         return False
     if _fills_park_late_cost(account, stale, ts):
@@ -16627,6 +17132,7 @@ def _fills_replay_line(line: str, S: "_FillsState") -> None:
         return
     o = _NT_ORDER_STATE_RE.search(line)
     if o:
+        _fills_bind_bracket(o["acct"], o["oid"], o["name"], o["action"], o["instr"], stamp, S)
         book = S.orders.setdefault((o["acct"], _alias_root(o["instr"]).upper()), {})
         book[o["oid"]] = (o["name"], o["state"], stamp, int(o["qty"]), o["action"])
         if o["name"] == "Entry":
