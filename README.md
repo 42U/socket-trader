@@ -61,6 +61,7 @@ The sim account is automatically swapped with your real NinjaTrader account name
 | **Prop firm mode** | Mark an account `prop` and the router enforces the rules a funded account lives under: **one position at a time with confirmed close-before-open**, no opposite sides across accounts (product-group aware), and a **verified flat-by-close** with per-firm deadline presets — research on ten firms in [`PROP_RULES.md`](PROP_RULES.md) |
 | **Global strategy filter** | One map — *"GoldStrat only trades GC, NasdaqStrat only NQ"* — applied to every account before any leg exists; exits are never filtered |
 | **Multi-strategy mode** | Subscribe to **several publisher strategies sharing a market** without them trampling each other: each strategy's close-then-place pair is **scoped to its own position** — a close from a strategy that holds nothing here is skipped, a shared position closes only the sender's contracts, and **same-direction entries stack** (within `max_contracts`); opposite entries still reset the market first |
+| **Signal expiry** | Every entry carries its own deadline (`expiry`) beside the order string. When it comes, SocketTrader closes **that signal's trade only** — its contracts, its stop and its target, by strategy id — on every account that took it; whatever else those accounts hold on the contract stays on. The clock survives a restart |
 | **Front-month roll guard** | A signal naming an **expiring contract month** (broker says *"liquidation only"*) is rolled to the known front before fan-out — synced from NinjaTrader's own rollover schedule via the AddOn, calendar fallback without it; old-month positions still get their closes |
 | **Per-account profiles** | Each account can filter which **symbols it trades**, trade micros or full-size, its own contract count, inverted direction, delayed or staggered entries, its own ATM template, whether opposite-direction resets **verify flat** before re-entering, and an optional **AI gate** — scoped per symbol / publisher strategy, and **exportable** to a file or straight onto another account |
 | **Balance outage armor** | A NinjaTrader broker-feed outage that zeroes every account reading is quarantined: last known balances are **held and marked stale** instead of tripping phantom stops or poisoning session baselines |
@@ -169,13 +170,17 @@ This happens automatically — no manual copying needed. If the files already ex
 
 ### ATM Strategy Selection
 
-The signal sent to NinjaTrader includes an **ATM Strategy template name** that controls how stops, targets, and trailing behavior are managed for each order. By default, SocketTrader uses `NQ_Med`.
+The signal sent to NinjaTrader includes an **ATM Strategy template name** that controls how stops, targets, and trailing behavior are managed for each order.
 
-If you want to use a different ATM strategy:
+**By default SocketTrader follows the publisher** (`FOLLOW`): every signal names the ATM template its strategy was built for, and that template is used whenever it is installed in your NinjaTrader. A strategy run on another strategy's stop and target is not that strategy. If a signal's template is not installed, the **fallback** template is used instead (`NQ_Med` unless you pick another).
 
-1. Create your custom ATM strategy template in NinjaTrader 8 (via the ATM Strategy selector on a chart or SuperDOM)
-2. Press `S` in SocketTrader to open Setup, then select **Strategy** to set the name
-3. The new name is saved to config and applied to all future signals
+To force every signal onto one template of your own (`LOCKED`):
+
+1. Create your ATM strategy template in NinjaTrader 8 (via the ATM Strategy selector on a chart or SuperDOM)
+2. Press `S` in SocketTrader to open Setup, select **Strategy**, choose the template (it becomes the fallback), and press `T` to switch the mode to `LOCKED (override)` — or use **Strategy** in the web UI
+3. The choice is saved to config and applied to all future signals
+
+An install that never chose a mode follows the publisher (this was `LOCKED` before 1.0.6; an explicit choice made earlier is kept).
 
 > The ATM strategy name in the signal **must match** an existing template in your NinjaTrader `templates/AtmStrategy/` folder, or the order will be rejected.
 
@@ -231,7 +236,7 @@ Press `S` to open the Setup menu for all configuration options:
 │  1. Server    (wss://host:8420/ws)               │
 │  2. Token     (****)                             │
 │  3. Accounts  (Sim101 +2 copy)                   │
-│  4. Strategy  (NQ_Med)                           │
+│  4. Strategy  (NQ_Med · FOLLOW)                  │
 │  5. Directory (/path/to/incoming)                │
 │  6. ATI Port  (36973)                            │
 │  7. Micros    (OFF)                              │
@@ -441,6 +446,15 @@ Accounts without a profile behave exactly as before — identical copy of the le
 
 **Feed gate (global).** With the bridge AddOn's feed watchdog running (see `addon/README.md`), every snapshot says whether NinjaTrader is still receiving prices. While it says `stale` or `reconnecting`, signal-driven entries are refused with a sticky alert, and a `REVERSEPOSITION` is cut down to its exit: an order sent into a dead feed fills at a frozen quote and its bracket is never managed. Exits and orders fired by hand always go through. The verdict has to be fresh (15 s) and the bridge connected; no verdict means no gate. `"feed_gate": "on" | "off"` in `.voidorigin_config.json`, **on** by default.
 
+**Signal expiry (global).** Each entry the publisher sends carries its own deadline in the envelope, beside the ATI string — `"expiry": "2026-12-09T15:55:00-05:00"` (ISO-8601 with an offset; usually 15:55 New York the same day, sometimes minutes after the entry). The server sends no close when that time comes: SocketTrader keeps the clock. When an entry file is written, its deadline is recorded against that entry's strategy id on that account (`EXPIRY SET` in the log); at the deadline a `CLOSESTRATEGY` for that id is written on every account that took the signal, so NinjaTrader cancels **that ATM's** stop and target and closes **its** contracts. Another strategy's position on the same contract is not touched, and no `CLOSEPOSITION` is sent. In the trade log the row reads `expiry` where a stop-out reads `stop`.
+
+- A trade that is already out when its time comes gets no file when the account is flat on that contract. If a teammate strategy still holds the contract the id is closed anyway and NinjaTrader answers "unknown strategy" — nothing happens, and the log says the trade was already out.
+- The clock stops when the trade is closed some other way first: its own stop or target (the contract goes flat), a publisher close, an opposite-direction reset, a flatten.
+- An entry that **arrives after its own deadline** (a reconnect replaying the queue) is not placed; a reversal in that state still closes what stands. A delayed, AI-gated or staggered leg whose deadline passes before its write is not written.
+- Clocks are saved to `.voidorigin_pnl/expiries.json` and survive a restart. A deadline that passed while the app was closed is acted on as soon as it is back and can see the account.
+- If NinjaTrader itself was restarted after the entry it no longer knows the strategy id. When that trade is all the account holds on the contract, the plain close is written instead (the same result). When another strategy shares the contract nothing can be closed selectively from outside, so nothing is closed and a red, sticky alert says to close that trade by hand.
+- Orders fired by hand have no deadline. `"expiry_close": "on" | "off"` in `.voidorigin_config.json`, **on** by default.
+
 ### Export & import
 
 A setup you've proven on one account shouldn't have to be retyped on the next. A profile travels as a small JSON document:
@@ -593,7 +607,8 @@ The **P&L** tab in the web UI is a standalone day-by-day trading record — no b
 
 - **Calendar** — the current month (navigable back through history) as a Mon–Fri grid with a weekly-totals column. Each day is washed green or red with intensity scaled to its P&L, and shows net, trade count and win rate. Days are keyed by **CME session close date**, so Sunday-evening trades land on Monday — the same convention as every session number in the app.
 - **Month statistics** — net P&L, green/red days, day and trade win rates, profit factor, average day, best/worst day, current streak, plus a cumulative **equity curve**.
-- **Day drill-down** — click any day for the full sheet: net P&L, trades, win rate, profit factor, average trade/win/loss, largest win/loss, gross profit/loss, long vs short split, average hold — then **by-symbol, by-strategy and by-account** breakdown tables, an intraday cumulative curve, and the complete trade log (time, account, symbol, side, qty, strategy, entry, hold time, P&L). Follower legs are tagged `copy` and rotation legs `round robin` beside the publisher's strategy name — the name itself is the same on every account, so a strategy's results add up across the group. A row with no strategy at all that was watched opening is `Manual`: a trade taken straight off a NinjaTrader chart.
+- **Day drill-down** — click any day for the full sheet: net P&L, trades, win rate, profit factor, average trade/win/loss, largest win/loss, gross profit/loss, long vs short split, average hold — then **by-symbol, by-strategy and by-account** breakdown tables, an intraday cumulative curve, and the complete trade log (**entered** and **exited** times, account, symbol, side, qty, strategy, entry → exit, hold time, P&L). Follower legs are tagged `copy` and rotation legs `round robin` beside the publisher's strategy name — the name itself is the same on every account, so a strategy's results add up across the group. A row with no strategy at all that was watched opening is `Manual`: a trade taken straight off a NinjaTrader chart.
+- **REBUILD** — one press re-reads **every session NinjaTrader still has a log for, today's included** (not just the month on screen) and holds each recorded row against it. In the log every exit is matched to the entry it closed — a stop or target to its own ATM's entry, an expiry close to the entry it names — so a row carries that strategy's own entry, exit, times and P&L even when several strategies held the contract at once. A row the log agrees with is left alone, with the exact dollars NinjaTrader booked; a row matched to the wrong entry, an estimate or an "unobserved fill" is replaced, priced so the account's day still adds up to its recorded balance. A day the log cannot account for (the log starts after the session did, or trades were deliberately removed from that day) is left exactly as recorded and named in the answer, which stays on the page until dismissed. Month files are backed up first (`2026-12.json.bak-rebuild-…`). The same replay runs by itself at every start for the session in progress.
 - **Corrections** — a row the recorder named wrong can be fixed without stopping the trader: put `{"v": 1, "rows": [{"day": "2026-10-08", "ts": <row ts>, "account": "Sim101", "strategy": "Gooping", "role": "follower"}]}` in `.voidorigin_pnl/corrections.json` (data home); it is applied once at the next start and removed.
 
 **How the numbers are measured.** The per-day net is the change in each managed account's realized cash balance over the session — the same source and definition as the Session P&L tile, so commissions are included and the calendar always agrees with what you watched during the day. Trades are the drill-down layer: when a position closes, the account's cash move in that window is attributed to the market that closed, tagged with the strategy that opened it. When several markets close inside one poll window the move is split by contracts closed and the rows are marked `≈`; entry commissions and any other drift show up as their own **fees / unattributed** line instead of being hidden inside trade numbers. The balance-outage quarantine applies here too — a NinjaTrader feed drop can never mint phantom trades or a phantom red day.

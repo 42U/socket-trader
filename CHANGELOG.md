@@ -1,9 +1,117 @@
 # Changelog
 
-## Unreleased
+## 1.0.6rc1 — 2026-12-09 (pre-release)
 
-Three faults from one live install, 2026-12-07/08. Each has a test built
-from that install's own NinjaTrader log lines.
+Faults and gaps from one live install, 2026-12-07 to 12-09. Each has a
+test built from that install's own NinjaTrader log lines or signal log,
+and each was run end to end against a simulated NinjaTrader that books
+cash the way the real one does.
+
+### Signal expiry
+- **New.** Every entry envelope carries its own deadline beside the ATI
+  string (`"expiry": "2026-12-09T15:55:00-05:00"` — all 578 entries in
+  that install's signal log, 2026-11-08 to 12-09; usually 15:55 New York,
+  once eleven minutes after the entry). The server sends no close when it
+  comes. SocketTrader now keeps the clock: at the deadline it writes a
+  `CLOSESTRATEGY` for **that entry's id** on every account that took the
+  signal — that ATM's contracts, stop and target — and nothing else the
+  account holds on the contract. Rows closed this way read `expiry`.
+- Already out and the account flat there: no file. Closed some other way
+  first (its bracket, a publisher close, a reset, a flatten): the clock
+  stops. Arrived after its own deadline: not placed. Clocks persist in
+  `expiries.json`; one that passed while the app was closed is acted on
+  at the next start. NinjaTrader restarted since the entry (the id is
+  unknown to it): the plain close when that trade is all the account
+  holds there, a red alert when a teammate strategy shares the contract.
+  `expiry_close` (`on` by default) switches it off. See the README.
+
+### REBUILD corrects today and everything NinjaTrader still has a log for
+- **Cause.** REBUILD on the session in progress kept every row the live
+  engine had cut "exactly" — including the rows matched to the wrong
+  entry, whose dollars had arrived cleanly. So after "each exit closes
+  its own entry" (below) a rebuild of today changed nothing. It also
+  covered only the month on screen.
+- **Fix.** One press re-reads every session NinjaTrader has a log for,
+  today's included. A recorded row stands only when the log tells the
+  same story — strategy, entry, exit, opening time, and dollars its own
+  prices allow; then it keeps the exact amount NinjaTrader booked. Any
+  other row is replaced and priced so the account's day still adds up
+  to its balance. On that install's record (1,024 rows, 15 sessions): 57
+  rows corrected, every day's total unchanged to the cent, rows closed
+  by a stop or target on their own entry 796 → 839 of 847 (the rest:
+  two same-second twins, four from opposite entries stacked before the
+  reset below existed, two on a day left as recorded).
+- **Do no harm.** An account-day the log cannot account for — the log
+  starts after the session did, or trades were removed from the day on
+  purpose with the balance adjusted — is left exactly as recorded when
+  the record adds up on its own, and named in the answer. Rows from
+  before the log's first line stand. The answer stays on the page.
+- Commission on rebuilt rows is shared by each market's learned rate
+  (an MNQ leg no longer pays an NQ leg's fee), and what entries still
+  open have paid is theirs, not the closed rows'.
+
+### NinjaTrader's dollars are first-in-first-out; the rows are not
+- NinjaTrader's realized P&L books every closing fill against the OLDEST
+  fill still open on the account, whichever order closed (its position
+  line after NQ-Sides' stop on 2026-12-09 reads the average of the two
+  NEWEST shorts). With each exit now closing its own entry, the cash for
+  a fill and the row for it differ whenever the exit was not the oldest
+  lot's — by $190 in that case, by one tick ($5) for two entries a tick
+  apart, which slipped through as "the commission". The engine now keeps
+  NinjaTrader's view beside the lots, knows what its dollars will say
+  for each fill (`nt_delta` on the row), recognises the move as that
+  fill's and reads the commission from it exactly. Rows are their own
+  entry and exit to the cent; by the time the account is flat the two
+  views have said the same thing.
+
+### A restart with two strategies on one contract
+Found by running the app end to end across a restart.
+- **The naked watch closed a protected position.** The log tail joins
+  NinjaTrader's log at its end, so stops submitted before a restart were
+  lines it never read. When one of two stacked strategies then exited,
+  the watch saw "Quantity=1" and no stop it knew of, and closed the
+  survivor at market fifteen seconds later as "1 contract with NO STOP".
+  The orders already working are now read back from the log when the
+  tail joins (back to NinjaTrader's own "Session Break", across the
+  midnight file change). If that read fails, positions older than this
+  run are not judged at all.
+- **The survivor lost its name.** A stack that lost one strategy while
+  the app was down came back as one lot at NinjaTrader's average price
+  named "A + B", and closed into a row with an entry it never had. The
+  start-up replay of the log ends holding exactly the lots still open;
+  the live engine now takes them (where they add up to what NinjaTrader
+  shows), commission parked on them included.
+- **A trade logged twice.** A fill the start-up replay had just written
+  a row for was cut again by the live engine a beat later, with an
+  "unseen" row cancelling one of them. Executions a replay has turned
+  into rows are now done for the live engine too.
+
+### A commission on the neighbouring trade
+Listed as a known limit in the notes below; fixed here. Both forms were
+found by random end-to-end sessions, where 2-4 rows a session were out
+by a share of one $2.18 fee with the total right; six such sessions now
+match NinjaTrader fill for fill, to the cent.
+- A trade that went in and was stopped out inside one realized move has
+  both its commissions in that move; the rows beside it only their
+  exits'. The move was shared by contracts alone, so the quick
+  stop-out's entry fee was spread over its neighbours. Each row is now
+  charged its exit, plus its entry where that is not yet parked on it.
+- An entry filling in the same second as an exit pays its commission
+  out of the same move, before its fill line has been read — there was
+  no lot to park the fee on, and the exit's row took it. A commission in
+  a move beyond what the waiting rows owe (commissions come in whole
+  contracts) now holds the move a poll for the entry's line.
+
+### Smaller changes
+- The trade log shows when each trade was **entered** as well as when it
+  was exited.
+- **Follow publisher is the default.** An install that never chose a
+  mode ran every signal on the one fallback template (`NQ_Med`). It now
+  uses the ATM template each signal names whenever that template is
+  installed, falling back otherwise. `LOCKED` is still one keypress in
+  Setup → Strategy; a choice already made is kept.
+
+The three faults from 2026-12-07/08 that started this release:
 
 ### Each exit closes its own entry
 - **Cause.** The trade log closed lots oldest-first on each account and
@@ -74,13 +182,22 @@ from that install's own NinjaTrader log lines.
   once per five.
 
 ### Known limits (not changed here)
-- A commission can still land on the neighbouring trade when an exit and
-  a new entry reach the snapshot before the entry's line is read (a
-  close-then-enter reset, or strategies entering a second or two apart):
-  the two trades are out by the fee in opposite directions and the day
-  total is right.
+- Rows already recorded with a commission share on the wrong trade (the
+  fault fixed above under "A commission on the neighbouring trade") are
+  left as they are by REBUILD: their prices allow the amount, and the
+  day total is right.
 - A fill whose log line arrives more than `FILLS_BOOK_GRACE_S` (6 s)
   after the snapshot shows it is treated as missed, as before.
+- The trade log nets an account's position: where an opposite-direction
+  entry was stacked on a standing one (possible before this release,
+  prevented since by the reset above), the standing trade's row ends at
+  that entry rather than at its own bracket. 20 of 1,023 rebuilt rows on
+  that install.
+- An expiry close is NinjaTrader's `CLOSESTRATEGY`. It was run here
+  end to end against a simulated NinjaTrader that answers it the way
+  this app's earlier notes record the real one doing; none of the
+  NinjaTrader logs still on that install (2026-11-16 on) contains one,
+  so the first deadline on the real one is its first live run.
 
 ### Entries into a dead data feed
 - The bridge AddOn gains a feed watchdog: a front-month canary

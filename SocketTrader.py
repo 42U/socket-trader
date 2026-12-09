@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "1.0.5"
+__version__ = "1.0.6rc1"
 
 # `SocketTrader.exe --version` / `python SocketTrader.py --version`: answered
 # before any import so installers and build checks get it in milliseconds.
@@ -409,7 +409,13 @@ _rr_last: str | None = None     # last account drawn — next round never starts
 account_stops: dict[str, str] = {}  # account -> "hard" | "soft" once its session limit trips.
                                     # Absent = tradeable. NOT persisted (session-local lockout).
 atm_strategy = "NQ_Med"        # ATM strategy template name (fallback)
-follow_publisher_strategy = False  # If True, use the publisher's strategy per-signal when locally installed
+# FOLLOW is the default: each signal names the ATM template its strategy was
+# built for, and that is the one used whenever it is installed locally
+# (`atm_strategy` is only the fallback when it is not). LOCKED — every
+# signal forced onto the one fallback template — is a choice the trader
+# makes in Setup -> Strategy, not what an untouched install does: a
+# strategy run on another strategy's stop and target is not that strategy.
+follow_publisher_strategy = True
 atm_aliases: dict[str, str] = {}   # publisher strategy id -> local ATM template (or base name)
 micro_mode = False             # If True, incoming instruments are translated to their CME micro (NQ→MNQ)
 nt_port = 36973                # NinjaTrader AT Interface port (default 36973)
@@ -3153,11 +3159,16 @@ def publisher_envelope_of(msg: str) -> dict:
         if not isinstance(data, dict):
             return {}
         strategy = sanitize_ati(str(data.get("strategy") or "").strip())
-        if not strategy:
+        expiry = parse_expiry(data.get("expiry"))
+        if not strategy and expiry is None:
             return {}
-        return {"strategy": strategy,
-                "event": str(data.get("event") or "").strip(),
-                "event_id": sanitize_ati(str(data.get("event_id") or "").strip())}
+        out = {"strategy": strategy,
+               "event": str(data.get("event") or "").strip(),
+               "event_id": sanitize_ati(str(data.get("event_id") or "").strip())}
+        if expiry is not None:
+            # The entry's own deadline (see "Signal expiry"): epoch seconds.
+            out["expiry"] = expiry
+        return out
     except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
         return {}
 
@@ -3265,6 +3276,22 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
                 return [], [("all accounts", f"feed gate: {why}")]
             _feed_gate_alert(why, "reversal downgraded to a close")
             logger.info(f"FEED GATE  reversal downgraded to close  signal={signal_text}")
+            signal_text = (f"CLOSEPOSITION;{parts[1] if len(parts) >= 2 else ''};"
+                           f"{instrument};;;;;;;;;;")
+            parts = signal_text.split(";")
+            cmd = "CLOSEPOSITION"
+
+    # Expiry: an entry that reaches this app after its own deadline is a
+    # trade the publisher already considers over (a reconnect replaying its
+    # queue, a clock far out). Not placed; a reversal still closes what
+    # stands, like every other refusal here.
+    if cmd in ("PLACE", "REVERSEPOSITION") and not manual:
+        why = expired_signal_reason(envelope)
+        if why:
+            if cmd == "PLACE":
+                _expiry_refused_alert(why, "entry refused", signal_text)
+                return [], [("all accounts", why)]
+            _expiry_refused_alert(why, "reversal downgraded to a close", signal_text)
             signal_text = (f"CLOSEPOSITION;{parts[1] if len(parts) >= 2 else ''};"
                            f"{instrument};;;;;;;;;;")
             parts = signal_text.split(";")
@@ -3517,6 +3544,10 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
             "cbo": cbo,
             "reset_first": reset_first,
             "strat_ident": ((envelope or {}).get("strategy", ""), pub_strategy),
+            # The signal's own deadline (epoch seconds), when it came with
+            # one: the entry this leg writes is closed then, by its id.
+            "expiry": ((envelope or {}).get("expiry") if final_cmd in ("PLACE", "REVERSEPOSITION")
+                       and not manual and expiry_close_on() else None),
             # Simple close-before-open entries (no delay/AI/stagger of
             # their own) are batched into ONE close-confirm-enter wave so
             # N accounts cost one snapshot and one confirmation instead
@@ -3886,6 +3917,8 @@ def _ledger_note_entry(account: str, instrument: str, action: str, qty,
            "qty": q,
            "side": 1 if (action or "").strip().upper() == "BUY" else -1,
            "ts": time.monotonic()}
+    if reset:
+        _expiry_forget(account, None, instrument, keep_sid=sid or "")   # the flip closed what stood there
     with _ledger_lock:
         rows = [] if reset else _ledger_fresh_rows(key)
         rows.append(row)
@@ -3901,6 +3934,7 @@ def _ledger_entries(account: str, instrument: str) -> list[dict]:
 
 def _ledger_clear(account: str, instrument: str | None = None):
     """Forget attribution after a full flatten — whole account or one root."""
+    _expiry_forget(account, None, instrument)     # nothing left there for a deadline to close
     with _ledger_lock:
         for key in list(_strategy_ledger):
             if key[0] != account:
@@ -3912,6 +3946,7 @@ def _ledger_clear(account: str, instrument: str | None = None):
 def _ledger_prune_sids(account: str, sids: set[str],
                        instrument: str | None = None):
     """Drop specific entries once a scoped/targeted close covers them."""
+    _expiry_forget(account, set(sids))            # closed by id already: their clocks stop
     with _ledger_lock:
         for key in list(_strategy_ledger):
             if key[0] != account:
@@ -4082,6 +4117,7 @@ def _ledger_prune_flat(account: str, root: str):
     key = (account, (root or "").upper())
     if _nt_entry_in_flight(account, root) is not False:
         return      # an entry may still be working here (or the log is out of view): rows stay
+    _expiry_forget(account, None, root, keep_fresh=True)    # flat: those entries are out, their clocks stop
     now = time.monotonic()
     with _ledger_lock:
         rows = _strategy_ledger.get(key)
@@ -4121,11 +4157,459 @@ def _ledger_note_file(plan: dict, sig: str):
                        manual=bool(plan.get("manual")),
                        source=plan.get("manual_source") or "", role=role,
                        action=parts[3])
+        if plan.get("expiry"):
+            _expiry_note(account, parts[2], parts[12], plan["expiry"],
+                         label=parts[11], action=parts[3], qty=parts[4])
     elif cmd == "CLOSEPOSITION" and len(parts) >= 3 and parts[2]:
         _ledger_clear(account, parts[2])
         _pnl_note_close(account, parts[2])
     elif cmd == "CLOSESTRATEGY" and len(parts) >= 13 and parts[12]:
         _ledger_prune_sids(account, {parts[12]})
+
+
+# ---------- Signal expiry ----------
+# Every entry the publisher sends carries its own deadline beside the ATI
+# string — all 578 entry envelopes in the signal log, 2026-11-08 to 12-09:
+#   {"event": "entry", "strategy": "mss_de_composite", ...,
+#    "entry_time": "2026-12-09T08:35:00-05:00",
+#    "expiry": "2026-12-09T15:55:00-05:00", ..., "signal": "PLACE;..."}
+# Usually 15:55 New York the same day; sometimes minutes after the entry
+# (NQ-Spice 2026-12-09: in at 06:55, expiry 07:06). The server sends no
+# close when the time comes — this app keeps the clock. At expiry the trade
+# THAT signal opened is closed on every account that took it: its
+# contracts, its stop and its target, by its strategy id (CLOSESTRATEGY).
+# Whatever else the account holds on that contract stays on.
+EXPIRY_KEY = "expiry_close"          # config: "on" (default) | "off"
+EXPIRY_FILE = "expiries.json"        # in PNL_DIR: deadlines still running + the closes they caused
+EXPIRY_POLL_S = 1.0
+EXPIRY_WRITE_TRIES = 30              # a close file that will not write is retried this many sweeps, then shouted
+EXPIRY_WATCH_S = 45.0                # how long a written close is watched for NinjaTrader's answer
+EXPIRY_BOOT_WAIT_S = 15.0            # a deadline that passed while this app was down waits this long for a live book
+EXPIRY_KEEP_CLOSED_S = 70 * 86400.0  # the closes are remembered this long, so any REBUILD can still name the exit
+_expiry_pending: dict[tuple[str, str], dict] = {}    # (account, strategy id) -> {at, instrument, label, side, qty, noted}
+_expiry_closed: "OrderedDict[tuple[str, str], float]" = OrderedDict()   # (account, strategy id) -> when its close was written
+_expiry_watch: dict[tuple[str, str], dict] = {}      # closes written, until NinjaTrader's answer is known
+_expiry_lock = threading.RLock()     # entries are noted on the loop; flattens prune from threads
+_expiry_dirty = False
+_expiry_loaded = False
+_expiry_loaded_at = 0.0
+_expiry_refused_logged = 0.0
+
+
+def expiry_close_on() -> bool:
+    return str(config_get(EXPIRY_KEY, "on") or "on").strip().lower() != "off"
+
+
+def parse_expiry(value) -> float | None:
+    """A publisher deadline as epoch seconds, or None when there is none to
+    act on. The wire form is ISO-8601 with a UTC offset
+    ("2026-12-09T15:55:00-05:00"); a trailing Z, a bare number (seconds or
+    milliseconds since the epoch) and a stamp with no offset (read as New
+    York time, the publisher's clock — every `entry_time` beside it is)
+    are understood too. Anything else is no deadline, never a guess."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        if not math.isfinite(v):
+            return None
+        v = v / 1000.0 if v >= 1e11 else v
+        return v if v >= 1e9 else None      # a moment since 2001, not a count or a bare date like 20261209
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return parse_expiry(float(s))
+    except ValueError:
+        pass
+    if len(s) <= 10:
+        return None                         # a date with no time of day names no moment to close at
+    if s[-1] in "zZ":
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ET)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _expiry_clock(at: float) -> str:
+    """A deadline the way the trader reads it: New York wall clock, with
+    the date when it is not today's."""
+    try:
+        dt = datetime.fromtimestamp(at, ET)
+    except (OverflowError, OSError, ValueError):
+        return "?"
+    today = datetime.now(ET).date()
+    return dt.strftime("%H:%M:%S ET") if dt.date() == today else dt.strftime("%Y-%m-%d %H:%M:%S ET")
+
+
+def _expiry_span(seconds: float) -> str:
+    s = int(abs(seconds))
+    if s < 90:
+        return f"{s}s"
+    if s < 5400:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def expired_signal_reason(envelope: dict | None, now: float | None = None) -> str | None:
+    """Why an entry must not be written — its own deadline has passed — or
+    None. A signal that reaches this app after its expiry (a reconnect
+    replaying the queue, a long delay rule) is a trade the publisher
+    already considers over."""
+    at = (envelope or {}).get("expiry")
+    if not at or not expiry_close_on():
+        return None
+    now = time.time() if now is None else now
+    if now < at:
+        return None
+    return f"signal expired {_expiry_clock(at)} ({_expiry_span(now - at)} ago)"
+
+
+def _expiry_refused_alert(why: str, what: str, signal_text: str) -> None:
+    global _expiry_refused_logged
+    _dash_set_alert(Fore.YELLOW + f"  ⏱  {what} — {why}" + Style.RESET_ALL)
+    now = time.time()
+    if now - _expiry_refused_logged >= 5.0:
+        _expiry_refused_logged = now
+        logger.warning(f"EXPIRY  {what}  reason={why}  signal={signal_text}")
+
+
+def _expiry_note(account: str, instrument: str, sid: str, at: float,
+                 label: str = "", action: str = "", qty=1) -> None:
+    """An entry with a deadline was just written: start its clock."""
+    global _expiry_dirty
+    sid = (sid or "").strip()
+    if not account or not sid or not at or not expiry_close_on():
+        return
+    try:
+        q = max(1, int(qty))
+    except (TypeError, ValueError):
+        q = 1
+    now = time.time()
+    with _expiry_lock:
+        _expiry_pending[(account, sid)] = {
+            "at": float(at), "instrument": instrument, "label": label or "",
+            "side": 1 if (action or "").strip().upper() == "BUY" else -1,
+            "qty": q, "noted": now}
+        while len(_expiry_pending) > 2048:
+            _expiry_pending.pop(min(_expiry_pending, key=lambda k: _expiry_pending[k]["noted"]))
+        _expiry_dirty = True
+    logger.info(f"EXPIRY SET  account={account}  {instrument}  strategy={label or '?'}  id={sid}  "
+                f"closes at {_expiry_clock(at)} (in {_expiry_span(at - now)})")
+
+
+def _expiry_forget(account: str, sids=None, instrument: str | None = None,
+                   keep_fresh: bool = False, keep_sid: str = "") -> None:
+    """These entries are being closed some other way (a reset, a publisher
+    close, a flatten) or their contract has gone flat: their clocks stop.
+    `sids` names them; without it every clock on `instrument`'s root (or on
+    the whole account) stops. `keep_fresh` spares entries written inside
+    INFLIGHT_OPEN_TTL_S — the fill a flat reading has not caught up with."""
+    global _expiry_dirty
+    root = _alias_root(instrument).upper() if instrument else None
+    now = time.time()
+    with _expiry_lock:
+        for key, rec in list(_expiry_pending.items()):
+            if key[0] != account or key[1] == keep_sid:
+                continue
+            if sids is not None and key[1] not in sids:
+                continue
+            if root is not None and _alias_root(rec["instrument"]).upper() != root:
+                continue
+            if keep_fresh and now - rec["noted"] <= INFLIGHT_OPEN_TTL_S:
+                continue
+            del _expiry_pending[key]
+            _expiry_dirty = True
+
+
+def _expiry_was_fired(account: str, sid: str) -> bool:
+    """Did this app close that entry because its deadline came?"""
+    return (account, sid) in _expiry_closed
+
+
+def _expiry_still_on(account: str, instrument: str, noted: float = 0.0,
+                     now: float | None = None) -> bool | None:
+    """Can anything of this entry still be open? False only on proof: a
+    trusted read shows the account flat on the contract, the entry is not
+    still on its way in (`noted` is when its file was written) and
+    NinjaTrader's log shows no bracket working there. None when no read
+    can vouch for the account right now."""
+    root = _alias_root(instrument).upper()
+    shown = None
+    exp = _account_root_exposure(account, instrument)          # the live bridge book, fresh
+    if exp is not None:
+        shown = exp["shown"]
+    else:
+        snap = _snap_latest_ok                                  # or a complete ATI dump, recent
+        if snap and time.time() - float(snap.get("ts") or 0.0) <= RESET_PROOF_FRESH_S:
+            shown = _root_qty(snap, account, instrument)
+    if shown is None and _nt_tail_alive():                      # or NinjaTrader's own position lines
+        key = (account, root)
+        pos = _nt_positions.get(key)
+        if pos is not None:
+            shown = int(pos[0])
+        elif key in _nt_position_seen:
+            shown = 0
+    if shown is None:
+        return None
+    if shown:
+        return True
+    # Flat on the book. The entry may simply not have landed yet: per
+    # NinjaTrader's own log when it is in view (an Entry working, or filled
+    # with no position line since), else by the age of the write alone.
+    landing = _nt_entry_in_flight(account, instrument)
+    if landing or (landing is None
+                   and (time.time() if now is None else now) - noted <= INFLIGHT_OPEN_TTL_S):
+        return True
+    working = [name for name, state, *_rest in list((_nt_orders.get((account, root)) or {}).values())
+               if state in _NT_INFLIGHT_STATES and _fills_bracket_kind(name)]
+    return bool(working)
+
+
+def _expiry_sweep(now: float | None = None) -> list[tuple[str, str]]:
+    """Close every entry whose deadline has come. Returns the (account,
+    strategy id) pairs a close was written for.
+
+    One CLOSESTRATEGY per entry: NinjaTrader cancels that ATM's stop and
+    target and closes its contracts; another strategy's position on the
+    same contract is not part of it. Entries that are provably out already
+    (the account is flat there) are dropped without a file. Everything else
+    gets the file — an entry whose own stop took it out earlier, while a
+    teammate strategy still holds the contract, is answered "unknown
+    strategy" by NinjaTrader and nothing happens."""
+    global _expiry_dirty
+    now = time.time() if now is None else now
+    with _expiry_lock:
+        due = sorted(((k, dict(r)) for k, r in _expiry_pending.items() if r["at"] <= now),
+                     key=lambda kr: (kr[1]["at"], kr[1]["noted"]))
+    fired: list[tuple[str, str]] = []
+    groups: dict[tuple[str, str], list[tuple[tuple[str, str], dict]]] = {}
+    for key, rec in due:
+        groups.setdefault((key[0], _alias_root(rec["instrument"]).upper()), []).append((key, rec))
+    for (account, root), items in groups.items():
+        instrument = items[0][1]["instrument"]
+        still = _expiry_still_on(account, instrument, max(r["noted"] for _k, r in items), now)
+        if items[0][1].get("restored") and now - _expiry_loaded_at < EXPIRY_BOOT_WAIT_S and (
+                still is None or (_nt_log_dir() and not _nt_tail_alive(now))):
+            # Just started: give the bridge a moment to say what is held,
+            # and the log tail a moment to attach — the close's own fill
+            # has to be read for its row to be cut from it.
+            continue
+        if still is False:
+            for key, rec in items:
+                logger.info(f"EXPIRY  account={account}  {rec['instrument']}  strategy={rec['label'] or '?'}  "
+                            f"id={key[1]}  reached {_expiry_clock(rec['at'])} already out — nothing to close")
+            _expiry_forget(account, {k[1] for k, _ in items})
+            continue
+        if not output_directory:
+            _expiry_write_failed(account, items, "no output directory")
+            continue
+        shown = _shown_qty(account, instrument)
+        targeted, written = 0, []
+        for key, rec in items:
+            sid = key[1]
+            if not write_signal_to_file(_close_strategy_file(account, sid)):
+                _expiry_write_failed(account, [(key, rec)], "the close file could not be written")
+                continue
+            lots = _fills_sid_lots(account, sid)
+            targeted += (sum(int(l["qty"]) for _r, l in lots) if lots
+                         else rec["side"] * rec["qty"])
+            written.append((key, rec))
+            fired.append(key)
+            with _expiry_lock:
+                _expiry_closed[key] = now
+                _expiry_closed.move_to_end(key)
+                _expiry_watch[key] = {"ts": now, "rec": rec}
+            late = now - rec["at"]
+            logger.info(f"EXPIRY CLOSE  account={account}  {rec['instrument']}  strategy={rec['label'] or '?'}  "
+                        f"id={sid}  expired {_expiry_clock(rec['at'])}"
+                        + (f" ({_expiry_span(late)} ago)" if late > 5 else "")
+                        + "  — closing that strategy's trade only")
+        if written:
+            sids = {k[1] for k, _ in written}
+            _note_close_dispatched(account, root, shown, targeted or None, tuple(sids))
+            _ledger_prune_sids(account, sids, instrument)       # stops these clocks too
+            _expiry_forget(account, sids)
+            names = ", ".join(dict.fromkeys(r["label"] or "?" for _k, r in written))
+            _dash_set_alert(Fore.YELLOW + f"  ⏱  [{account}] expiry {_expiry_clock(written[0][1]['at'])} — "
+                            f"closing {names} on {root}" + Style.RESET_ALL)
+            with _expiry_lock:
+                _expiry_dirty = True
+    _expiry_watch_answers(now)
+    with _expiry_lock:
+        cutoff = now - EXPIRY_KEEP_CLOSED_S
+        while _expiry_closed and next(iter(_expiry_closed.values())) < cutoff:
+            _expiry_closed.popitem(last=False)
+            _expiry_dirty = True
+    return fired
+
+
+def _expiry_write_failed(account: str, items: list, why: str) -> None:
+    """The close could not be written: keep the clock, retry next sweep,
+    and after EXPIRY_WRITE_TRIES say in red that the trade is still on."""
+    global _expiry_dirty
+    for key, _rec in items:
+        with _expiry_lock:
+            rec = _expiry_pending.get(key)
+            if rec is None:
+                continue
+            rec["tries"] = int(rec.get("tries") or 0) + 1
+            tries = rec["tries"]
+            if tries > EXPIRY_WRITE_TRIES:
+                del _expiry_pending[key]
+                _expiry_dirty = True
+        if tries == 1:
+            logger.error(f"EXPIRY  account={account}  id={key[1]}  close not written ({why}) — retrying")
+        if tries == EXPIRY_WRITE_TRIES + 1:
+            _dash_set_alert(
+                Fore.RED + Style.BRIGHT +
+                f"  ⛔  [{account}] {_rec['label'] or key[1]} expired at {_expiry_clock(_rec['at'])} but its "
+                f"close could not be written ({why}) — close that trade by hand." + Style.RESET_ALL,
+                sticky=True)
+            logger.error(f"EXPIRY  account={account}  id={key[1]}  close NOT written after "
+                         f"{EXPIRY_WRITE_TRIES} tries ({why}) — the trade is still open")
+
+
+def _expiry_watch_answers(now: float) -> None:
+    """What NinjaTrader made of each expiry close. "Unknown strategy" for an
+    entry whose lots are gone is the normal answer for one that was already
+    out. For an entry whose lots are STILL open it means NinjaTrader lost
+    the id (it was restarted since the entry): if that entry is all the
+    account holds on the contract, the plain close does the same job and is
+    written; if a teammate strategy holds it too there is no way to close
+    one without the other from here, and the trader is told in red."""
+    for key, w in list(_expiry_watch.items()):
+        account, sid = key
+        rec, stamp = w["rec"], w["ts"]
+        if now - stamp > EXPIRY_WATCH_S:
+            _expiry_watch.pop(key, None)
+            continue
+        if _nt_unknown_sids.get(sid, 0.0) < stamp - 2.0:
+            continue
+        _expiry_watch.pop(key, None)
+        lots = _fills_sid_lots(account, sid)
+        if not lots:
+            logger.info(f"EXPIRY  account={account}  id={sid}  NinjaTrader no longer has that "
+                        "strategy — it was already out")
+            continue
+        root = lots[0][0]
+        mine = sum(int(l["qty"]) for _r, l in lots)
+        every = sum(int(l["qty"]) for l in _fills_lots.get((account, root)) or [])
+        shown = _shown_qty(account, rec["instrument"])
+        if mine == every and shown is not None and shown == mine:
+            logger.warning(f"EXPIRY  account={account}  {rec['instrument']}  strategy={rec['label'] or '?'}  "
+                           f"NinjaTrader no longer knows id={sid} but its {abs(mine)} contract(s) are all the "
+                           "account holds there — plain close written")
+            fire_close_position(account, rec["instrument"])
+        elif shown is None or shown:
+            _dash_set_alert(
+                Fore.RED + Style.BRIGHT +
+                f"  ⛔  [{account}] {rec['label'] or sid} expired at {_expiry_clock(rec['at'])} but NinjaTrader "
+                f"no longer knows its strategy id (restarted since the entry?) and other trades share "
+                f"{root} — close that trade by hand." + Style.RESET_ALL, sticky=True)
+            logger.error(f"EXPIRY  account={account}  {rec['instrument']}  strategy={rec['label'] or '?'}  "
+                         f"id={sid} unknown to NinjaTrader with its lots still open and other positions on "
+                         f"{root} — NOT closed; close it by hand")
+
+
+def _expiry_save(force: bool = False) -> None:
+    """Persist the running clocks and the closes they caused: a restart
+    keeps every deadline, and a rebuild can still say which exits were
+    expiries."""
+    global _expiry_dirty
+    if not _expiry_dirty and not force:
+        return
+    if not _expiry_loaded or not _pnl_dir_ready():
+        return
+    with _expiry_lock:
+        payload = {
+            "v": 1,
+            "pending": [{"account": a, "sid": s,
+                         **{k: r[k] for k in ("at", "instrument", "label", "side", "qty", "noted")}}
+                        for (a, s), r in _expiry_pending.items()],
+            "closed": [{"account": a, "sid": s, "ts": round(t, 3)} for (a, s), t in _expiry_closed.items()],
+        }
+        _expiry_dirty = False
+    path = PNL_DIR / EXPIRY_FILE
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        _expiry_dirty = True
+        logger.warning(f"EXPIRY  clocks not saved: {exc}")
+
+
+def _expiry_load() -> int:
+    """Bring back the clocks a previous run left running. One whose time
+    passed while this app was down is acted on at the first sweep."""
+    global _expiry_loaded, _expiry_loaded_at
+    if _expiry_loaded:
+        return 0
+    _expiry_loaded, _expiry_loaded_at = True, time.time()
+    try:
+        doc = json.loads((PNL_DIR / EXPIRY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    with _expiry_lock:
+        for ent in (doc.get("closed") or []) if isinstance(doc, dict) else []:
+            try:
+                _expiry_closed.setdefault((str(ent["account"]), str(ent["sid"])), float(ent["ts"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        for ent in (doc.get("pending") or []) if isinstance(doc, dict) else []:
+            try:
+                key = (str(ent["account"]), str(ent["sid"]))
+                rec = {"at": float(ent["at"]), "instrument": str(ent["instrument"]),
+                       "label": str(ent.get("label") or ""),
+                       "side": 1 if int(ent.get("side") or 1) > 0 else -1,
+                       "qty": max(1, int(ent.get("qty") or 1)),
+                       "noted": float(ent.get("noted") or ent["at"]), "restored": True}
+            except (KeyError, TypeError, ValueError):
+                continue
+            if key[0] and key[1] and key not in _expiry_pending:
+                _expiry_pending[key] = rec
+                n += 1
+    if n:
+        logger.info(f"EXPIRY  {n} deadline(s) restored from the previous run")
+    return n
+
+
+async def expiry_task():
+    """Keep the clock on every entry that came with a deadline."""
+    await asyncio.to_thread(_expiry_load)
+    try:
+        while not shutdown.is_set():
+            with _expiry_lock:
+                nxt = min((r["at"] for r in _expiry_pending.values()), default=None)
+            ahead = None if nxt is None else nxt - time.time()
+            # Wake AT the next deadline; one already past and still here is
+            # waiting on something (a book, a retry) and gets the plain poll.
+            wait = EXPIRY_POLL_S if ahead is None or ahead <= 0 else min(EXPIRY_POLL_S, max(0.05, ahead))
+            await asyncio.sleep(wait)
+            try:
+                if expiry_close_on():
+                    _expiry_sweep()
+                await asyncio.to_thread(_expiry_save)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"EXPIRY  {exc!r}")
+    except asyncio.CancelledError:
+        pass
+    finally:
+        try:
+            _expiry_save(force=True)      # on the way out: no clock is lost to a restart
+        except Exception:
+            pass
 
 
 # ---------- Live-bridge book ----------
@@ -5468,6 +5952,8 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                         f"reason={_leg_blocked(account, manual, role)}")
             break
         reason = _leg_blocked(account, manual, role)
+        if not reason and plan.get("expiry") and time.time() >= plan["expiry"]:
+            reason = f"signal expired {_expiry_clock(plan['expiry'])}"     # a delay, an AI gate or a stagger outlived it
         if reason:
             logger.info(f"LEG ABORTED  account={account}  at tranche {i + 1}/{len(tranches)}  reason={reason}")
             break
@@ -11556,6 +12042,11 @@ _NT_EXECUTION_RE = re.compile(
 # reads attribution from here first — live and when rebuilding a day from
 # the log — so a label never depends on what this process remembers.
 _NT_OIF_RE = re.compile(r"\|1\|1\|OIF, '(?P<oif>(?:PLACE|REVERSEPOSITION);[^']*)' processing")
+# A CLOSESTRATEGY this app wrote, echoed the same way. It names ONE entry by
+# its id; the Close order NinjaTrader submits next on that account is that
+# entry's exit, whatever else the account holds on the contract.
+_NT_CLOSESTRATEGY_RE = re.compile(
+    r"\|1\|1\|OIF, 'CLOSESTRATEGY;(?P<acct>[^;']*);[^']*;(?P<sid>[^;']+)' processing")
 BRACKET_GUARD_FILL_WINDOW_S = 5.0   # the position line that explains a bracket fill comes this soon after
 _bracket_fills: dict[tuple[str, str], tuple[float, str, str]] = {}   # (acct, NT name) -> (stamp, order id, name)
 
@@ -11797,6 +12288,11 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         _nt_unknown_sids[u["sid"]] = _nt_log_stamp(line) or now
         if len(_nt_unknown_sids) > 256:
             _nt_unknown_sids.pop(min(_nt_unknown_sids, key=_nt_unknown_sids.get), None)
+        _fills_drop_close_ask(u["sid"])
+        return None
+    cs = _NT_CLOSESTRATEGY_RE.search(line)
+    if cs:
+        _fills_note_close_ask(cs["acct"], cs["sid"], _nt_log_stamp_ms(line) or now)
         return None
     cf = _NT_CLOSE_FAILED_RE.search(line)
     if cf:
@@ -11838,6 +12334,8 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
     if o:
         _fills_bind_bracket(o["acct"], o["oid"], o["name"], o["action"], o["instr"],
                             _nt_log_stamp_ms(line) or now)
+        _fills_bind_close(o["acct"], o["oid"], o["name"], o["action"], o["instr"], int(o["qty"]),
+                          _nt_log_stamp_ms(line) or now)
         book = _nt_orders.setdefault((o["acct"], _alias_root(o["instr"]).upper()), {})
         book[o["oid"]] = (o["name"], o["state"], _nt_log_stamp_ms(line) or now, int(o["qty"]), o["action"])
         if len(book) > 48:
@@ -11940,6 +12438,14 @@ def _naked_watch(now: float | None = None) -> list[str]:
         if covered >= abs(qty):
             _uncovered_since.pop(key, None)
             continue
+        if _nt_seed_blind_since:
+            # The orders working before this app started could not be read
+            # back: a position that was open then may have a stop this
+            # watch has never seen. Only positions opened since are judged.
+            lots = _fills_lots.get(key) or []
+            if not lots or any(float(l.get("ts") or 0.0) < _nt_seed_blind_since for l in lots):
+                _uncovered_since.pop(key, None)
+                continue
         since = _uncovered_since.setdefault(key, now)
         if now - since < BRACKET_ATTACH_S:
             continue
@@ -12016,16 +12522,83 @@ def _close_ack_watch(now: float | None = None) -> list[str]:
     return flagged
 
 
+NT_SEED_FILES = 4              # how many log files back the seed looks for where this NinjaTrader run began
+_nt_seed_blind_since = 0.0     # set when the seed could not be read: orders from before then are unknown
+
+
+def _nt_seed_working_orders(log_dir: str, path: str, upto: int) -> int:
+    """What was already working when this app joined NinjaTrader's log.
+
+    The tail joins the log at its END — fills from before are history, not
+    news. Working orders are not history: a stop submitted an hour before a
+    restart is still protecting its position. Without them the naked watch
+    saw, after any restart with two strategies on one contract, the first
+    exit's position line ("Quantity=1") and no stop it knew of, and closed
+    the surviving strategy's position fifteen seconds later as "1 contract
+    with NO STOP" — its stop working the whole time. (The same blindness,
+    from a different cause, flattened two strategies' legs at midnight on
+    2026-11-02.)
+
+    Reads every order line NinjaTrader logged since it started — back
+    through earlier files to the one that opens with its "Session Break"
+    line, at most NT_SEED_FILES of them, and in the current file only the
+    part before `upto`, the byte the tail took over from — and records the
+    Stop and Target orders whose last state is still an open one. Orders
+    from before NinjaTrader's own start are another process's and are not
+    carried over. Returns how many were recorded."""
+    cur = os.path.basename(path)
+
+    def real(n: str) -> bool:
+        # A one-line "Session Break" stub (a second launch attempt, its own
+        # shutdown) is not where this NinjaTrader run began — see _nt_log_file.
+        try:
+            return n == cur or os.path.getsize(os.path.join(log_dir, n)) > NT_LOG_STUB_BYTES
+        except OSError:
+            return False
+    names = sorted(n for n in os.listdir(log_dir)
+                   if n.startswith("log.") and n.endswith(".txt") and ".en." not in n and n <= cur and real(n))
+    chain: list[str] = []
+    for n in reversed(names[-NT_SEED_FILES:]):
+        chain.insert(0, n)
+        try:
+            with open(os.path.join(log_dir, n), "rb") as f:
+                head = f.read(256)
+        except OSError:
+            continue
+        if b"Session Break" in head.split(b"\n", 1)[0]:
+            break
+    book: dict[tuple[str, str, str], tuple] = {}
+    for n in chain:
+        with open(os.path.join(log_dir, n), "rb") as f:
+            raw = f.read(upto) if n == cur else f.read()
+        for ln in raw.decode("utf-8", "replace").splitlines():
+            if "|Session Break" in ln:
+                book.clear()            # NinjaTrader started here
+                continue
+            o = _NT_ORDER_STATE_RE.search(ln)
+            if not o or not _fills_bracket_kind(o["name"]):
+                continue
+            book[(o["acct"], _alias_root(o["instr"]).upper(), o["oid"])] = (
+                o["name"], o["state"], _nt_log_stamp_ms(ln) or 0.0, int(o["qty"]), o["action"])
+    seeded = 0
+    for (acct, root, oid), rec in book.items():
+        if rec[1] in _NT_INFLIGHT_STATES:
+            _nt_orders.setdefault((acct, root), {}).setdefault(oid, rec)
+            seeded += 1
+    return seeded
+
+
 async def bracket_guard_task():
     """Tail NinjaTrader's log for rejected ATM bracket orders.
 
     Reads only what NT appended since the last look, off the event loop;
     a quiet second costs one stat. Idle until an output directory names
     the NinjaTrader folder."""
-    global _nt_tail_seen
+    global _nt_tail_seen, _nt_seed_blind_since
     tail = _LogTail()
     path = None
     polls = 0
+    seeded = False
     while not shutdown.is_set():
         try:
             await asyncio.sleep(BRACKET_GUARD_POLL_S)
@@ -12039,7 +12612,23 @@ async def bracket_guard_task():
             if not path:
                 continue
             try:
-                for line in await asyncio.to_thread(tail.read, path):
+                lines = await asyncio.to_thread(tail.read, path)
+                if not seeded and tail.path:
+                    # Joined at the end of the file: learn what was already
+                    # working before that byte, once, before anything below
+                    # judges a position by the stops it can see.
+                    seeded = True
+                    try:
+                        n = await asyncio.to_thread(_nt_seed_working_orders, log_dir, tail.path, tail.offset
+                                                    - len(tail.buf))
+                        if n:
+                            logger.info(f"BRACKET GUARD  {n} stop/target order(s) already working in "
+                                        "NinjaTrader's log when this app started — known to the watch")
+                    except Exception as exc:
+                        _nt_seed_blind_since = time.time()
+                        logger.warning(f"BRACKET GUARD  could not read back the orders already working "
+                                       f"({exc!r}) — positions opened before now are not judged for a missing stop")
+                for line in lines:
                     try:
                         _bracket_guard_event(line)
                     except Exception as exc:
@@ -16018,6 +16607,7 @@ _fills_dirty = False
 _fills_seen_xids: "OrderedDict[str, float]" = OrderedDict()   # execution ids already applied
 _fills_last_row: dict[tuple[str, str], tuple[str, dict]] = {}  # (account, ROOT) -> (closing order id, its row)
 _fills_last_exec: dict[str, float] = {}                # account -> stamp of the last execution line read for it
+FILLS_CLOSE_BIND_S = 30.0      # a CLOSESTRATEGY's Close order follows its file within this (bracket cancels first)
 FILLS_MERGE_S = 60.0           # partial fills of one closing order land in one row
 # Dollars per 1.00 of price, by root. The bridge reports NinjaTrader's own
 # PointValue per position (snapshot "pv"), which wins; this table is the
@@ -16114,6 +16704,23 @@ FILLS_OIF_BIND_S = 15.0        # the Entry for a file is submitted within this o
 # outlives its position can be named when it fires (see _fills_orphan_label).
 _fills_bracket_owner: "OrderedDict[tuple[str, str], str]" = OrderedDict()            # (account, bracket order id) -> strategy
 _fills_bracket_entry: "OrderedDict[tuple[str, str], str]" = OrderedDict()            # (account, bracket order id) -> its Entry's order id
+# One entry, one id: the strategy id this app wrote in field 13 of the order
+# file. NinjaTrader's Entry order for that file carries it from here on, the
+# lots that order opens carry it (and keep it across a restart), and a
+# CLOSESTRATEGY naming it closes those lots — not whichever is oldest.
+_fills_oid_sid: "OrderedDict[tuple[str, str], str]" = OrderedDict()       # (account, Entry order id) -> strategy id
+_fills_close_asks: dict[str, list[dict]] = {}                             # account -> CLOSESTRATEGY files NT has read: {ts, sid, why}
+_fills_close_sid: "OrderedDict[tuple[str, str], tuple[str, str]]" = OrderedDict()   # (account, Close order id) -> (strategy id it closes, why)
+# NinjaTrader's own view of the same position. Its account realized P&L is
+# first-in-first-out: whichever order closes, the money it books is against
+# the OLDEST fill still open (Sim101 2026-12-09: NQ-Sides' stop at 26428
+# booked +$430 — NQ-Spice's 26449.50 entry — for a trade that made $240).
+# The rows are cut per strategy, each exit against its own entry; this list
+# is kept beside the lots only to know what NinjaTrader's dollars will say
+# about each fill, so a realized move can be recognised as that fill's and
+# its commission read from it exactly. Same quantity as the lots at all
+# times; the two differ only in which fills are still open.
+_fills_cash: dict[tuple[str, str], list[list]] = {}    # (account, ROOT) -> [[signed qty, price], ...] oldest first
 _fills_bracket_claims: "OrderedDict[tuple[str, str, str], str]" = OrderedDict()      # (account, entry order id, bracket name) -> bracket order id
 FILLS_BRACKET_BIND_S = 5.0     # an ATM's brackets are submitted within this of its Entry filling
 ORPHAN_BRACKET_LABEL = "orphan ATM bracket"   # a bracket nobody can name opened the position
@@ -16133,6 +16740,8 @@ class _FillsState:
             self.oif_pending, self.oid_label = _fills_oif_pending, _fills_oid_label
             self.bracket_owner, self.bracket_claims = _fills_bracket_owner, _fills_bracket_claims
             self.bracket_entry = _fills_bracket_entry
+            self.oid_sid, self.close_asks, self.close_sid = _fills_oid_sid, _fills_close_asks, _fills_close_sid
+            self.cash = _fills_cash
             self.orders, self.meta, self.recent = _nt_orders, _pnl_open_meta, _pnl_recent
             self.sink: list | None = None          # rows go to the record
             self.accounts: set[str] | None = None  # target_accounts() decides
@@ -16142,6 +16751,8 @@ class _FillsState:
             self.oif_pending, self.oid_label = {}, OrderedDict()
             self.bracket_owner, self.bracket_claims = OrderedDict(), OrderedDict()
             self.bracket_entry = OrderedDict()
+            self.oid_sid, self.close_asks, self.close_sid = OrderedDict(), {}, OrderedDict()
+            self.cash = {}
             self.orders, self.meta, self.recent = {}, {}, {}
             self.sink = []
             self.accounts = set()
@@ -16181,7 +16792,7 @@ def _fills_note_oif(oif: str, stamp: float, state: "_FillsState | None" = None) 
     role = "follower" if sid.endswith("~" + account) else ""
     key = (account, _alias_root(instr).upper())
     rows = [r for r in S.oif_pending.get(key) or [] if stamp - r["ts"] <= FILLS_OIF_BIND_S]
-    rows.append({"ts": stamp, "side": side, "qty": q, "label": label, "role": role})
+    rows.append({"ts": stamp, "side": side, "qty": q, "label": label, "role": role, "sid": sid})
     S.oif_pending[key] = rows[-8:]
 
 
@@ -16200,10 +16811,101 @@ def _fills_bind_order(account: str, oid: str, instr: str, action: str, qty: int,
     for i, r in enumerate(rows):
         if r["side"] == side and r["qty"] == qty and 0 <= stamp - r["ts"] <= FILLS_OIF_BIND_S:
             S.oid_label[(account, oid)] = (r["label"], r["role"])
+            if r.get("sid"):
+                S.oid_sid[(account, oid)] = r["sid"]
             del rows[i]
             break
     while len(S.oid_label) > 1024:
         S.oid_label.popitem(last=False)
+    while len(S.oid_sid) > 1024:
+        S.oid_sid.popitem(last=False)
+
+
+def _fills_sid_lots(account: str, sid: str, state: "_FillsState | None" = None) -> list[tuple[str, dict]]:
+    """(root, lot) for every open lot the entry with this strategy id opened."""
+    if not sid:
+        return []
+    S = _fills_state(state)
+    return [(root, lot) for (acct, root), lots in S.lots.items() if acct == account
+            for lot in lots if lot.get("sid") == sid]
+
+
+def _fills_note_close_ask(account: str, sid: str, stamp: float,
+                          state: "_FillsState | None" = None) -> None:
+    """NinjaTrader read a CLOSESTRATEGY for this id: the next Close order on
+    the account that fits the entry's lots is its exit. `why` is "expiry"
+    when the signal's deadline is what closed it (this app wrote the file
+    for that reason and says so in expiries.json, which a rebuild reads
+    too), "" for any other scoped close."""
+    S = _fills_state(state)
+    sid = (sid or "").strip()
+    if not sid:
+        return
+    account = (account or "").strip()
+    if not account:     # a publisher's own CLOSESTRATEGY carries no account: the id alone names it
+        account = next((a for (a, _o), v in S.oid_sid.items() if v == sid), "")
+        if not account:
+            account = next((a for (a, _r), lots in S.lots.items()
+                            for l in lots if l.get("sid") == sid), "")
+    if not account:
+        return
+    asks = [a for a in S.close_asks.get(account) or []
+            if stamp - a["ts"] <= FILLS_CLOSE_BIND_S and a["sid"] != sid]
+    asks.append({"ts": stamp, "sid": sid, "why": "expiry" if _expiry_was_fired(account, sid) else ""})
+    S.close_asks[account] = asks[-16:]
+
+
+def _fills_drop_close_ask(sid: str, state: "_FillsState | None" = None) -> None:
+    """NinjaTrader answered "unknown strategy": no Close order is coming for it."""
+    S = _fills_state(state)
+    for account, asks in list(S.close_asks.items()):
+        keep = [a for a in asks if a["sid"] != sid]
+        if keep:
+            S.close_asks[account] = keep
+        else:
+            S.close_asks.pop(account, None)
+
+
+def _fills_bind_close(account: str, oid: str, name: str, action: str, instr: str, qty: int,
+                      stamp: float, state: "_FillsState | None" = None) -> None:
+    """First sight of a Close order: if NinjaTrader read a CLOSESTRATEGY for
+    this account within FILLS_CLOSE_BIND_S and that entry's lots are what
+    this order would take out (same contract, the other side, the same
+    size), the order is that entry's exit. Asks are answered oldest first —
+    NinjaTrader works the files in the order it read them. A Close nobody
+    asked for by id (a CLOSEPOSITION, a flatten, Chart Trader's Close
+    button) binds to nothing and closes oldest-first as before."""
+    S = _fills_state(state)
+    if not oid or not (name or "").lower().startswith("close") or (account, oid) in S.close_sid:
+        return
+    S.close_sid[(account, oid)] = ("", "")
+    while len(S.close_sid) > 1024:
+        S.close_sid.popitem(last=False)
+    asks = [a for a in S.close_asks.get(account) or [] if 0 <= stamp - a["ts"] <= FILLS_CLOSE_BIND_S]
+    if not asks:
+        S.close_asks.pop(account, None)
+        return
+    act = (action or "").strip().lower()
+    exits = 1 if act.startswith("sell") else -1 if act.startswith("buy") else 0   # a Sell close exits a long
+    lots = S.lots.get((account, _alias_root(instr).upper())) or []
+    pick = None
+    for exact in (True, False):
+        for a in asks:
+            mine = [l for l in lots if l.get("sid") == a["sid"]
+                    and (not exits or (1 if l["qty"] > 0 else -1) == exits)]
+            if not mine:
+                continue
+            if exact and sum(abs(int(l["qty"])) for l in mine) != qty:
+                continue
+            pick = a
+            break
+        if pick:
+            break
+    if pick is None:
+        S.close_asks[account] = asks
+        return
+    S.close_sid[(account, oid)] = (pick["sid"], pick.get("why") or "")
+    S.close_asks[account] = [a for a in asks if a is not pick]
 
 
 def _fills_bracket_kind(name: str) -> str:
@@ -16400,6 +17102,7 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
     signed = qty if mp == "Long" else -qty
     lots = S.lots.setdefault(key, [])
     net = sum(int(l["qty"]) for l in lots)
+    fifo_pts = _fills_cash_apply(S, key, lots, signed, price)
     rows: list[dict] = []
     remaining = abs(signed)
     direction = 1 if signed > 0 else -1
@@ -16409,6 +17112,7 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
         # then whatever else is held, oldest first.
         pieces: list[dict] = []
         own = _fills_own_lots(account, oid, lots, S)
+        done_sids: set[str] = set()
         for lot in own + [l for l in lots if not any(l is o for o in own)]:
             if not remaining:
                 break
@@ -16416,6 +17120,8 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
                 continue
             held = abs(int(lot["qty"]))
             take = min(remaining, held)
+            if take == held and lot.get("sid") and any(lot is o for o in own):
+                done_sids.add(lot["sid"])        # this entry's own exit took it out, whole
             share_cost = float(lot.get("cost") or 0.0) * take / held
             pieces.append({"qty": take, "price": float(lot["price"]), "ts": lot["ts"],
                            "strategy": lot.get("strategy") or "", "role": lot.get("role") or "",
@@ -16426,8 +17132,16 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
                 lot["qty"] = (held - take) * (1 if lot["qty"] > 0 else -1)
                 lot["cost"] = float(lot.get("cost") or 0.0) - share_cost
             remaining -= take
+        if S.live and done_sids:
+            # Closed by its own stop, target or close-by-id: nothing is left
+            # for that entry's deadline to do. (Only then — a lot a hand
+            # order happened to net is not proof its ATM is gone.)
+            still = {l.get("sid") for l in lots}
+            _expiry_forget(account, done_sids - still)
         if pieces:
-            rows.append(_fills_cut_row(account, root, instrument, pieces, price, oid, stamp, S))
+            own_pts = sum((price - p["price"]) * p["side"] * p["qty"] for p in pieces)
+            rows.append(_fills_cut_row(account, root, instrument, pieces, price, oid, stamp, S,
+                                       fifo_extra=fifo_pts - own_pts))
     if remaining:
         # Opening (or the far side of a reversal) — or a bracket or a
         # Close doing what it was never meant to: opening a position.
@@ -16440,6 +17154,9 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
                 label = _fills_orphan_label(account, root, oid, stamp, S)
         lot = {"qty": remaining * direction, "price": price, "ts": stamp,
                "strategy": label, "role": role, "cost": 0.0, "oid": oid}
+        sid = S.oid_sid.get((account, oid)) if oid else None
+        if sid and not _fills_bracket_kind(filled_by):
+            lot["sid"] = sid            # the entry's own id: a CLOSESTRATEGY naming it closes this lot
         mine = [b for (a, e, _n), b in S.bracket_claims.items() if a == account and e == oid] if oid else []
         if mine:
             lot["brackets"] = mine          # a later partial fill of an Entry whose bracket is already up
@@ -16469,6 +17186,49 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
     return rows
 
 
+def _fills_cash_apply(S: "_FillsState", key: tuple[str, str], lots: list[dict],
+                      signed: int, price: float) -> float:
+    """Apply one fill the way NinjaTrader's realized P&L does — against the
+    oldest fills still open — and return what that closes, in price × size
+    (Σ (exit − entry) · side · contracts; 0 for a fill that only opens).
+
+    The list is rebuilt from the lots whenever the two disagree on what is
+    held (a file saved by an older build, lots adopted from a snapshot):
+    oldest first, which is exactly what it would have been had every exit
+    so far closed its own entry."""
+    book = S.cash.get(key)
+    if book is None or sum(int(l[0]) for l in book) != sum(int(l["qty"]) for l in lots):
+        book = [[int(l["qty"]), float(l["price"])]
+                for l in sorted(lots, key=lambda l: float(l.get("ts") or 0.0)) if int(l["qty"])]
+    remaining, pts = abs(signed), 0.0
+    while remaining and book and (book[0][0] > 0) != (signed > 0):
+        held = abs(book[0][0])
+        take = min(held, remaining)
+        side = 1 if book[0][0] > 0 else -1
+        pts += (price - book[0][1]) * side * take
+        if take == held:
+            book.pop(0)
+        else:
+            book[0][0] = (held - take) * side
+        remaining -= take
+    if remaining:
+        book.append([remaining * (1 if signed > 0 else -1), price])
+    if book:
+        S.cash[key] = book
+    else:
+        S.cash.pop(key, None)
+    return pts
+
+
+def _fills_cash_gross(row: dict) -> float | None:
+    """What NinjaTrader's realized P&L books for this row's exit, before
+    commission: the row's own gross plus `nt_delta` — the difference
+    first-in-first-out makes when the exit closed an entry that was not
+    the oldest one open. None for a row with no price-based gross."""
+    g = row.get("gross")
+    return None if g is None else float(g) + float(row.get("nt_delta") or 0.0)
+
+
 def _fills_own_lots(account: str, oid: str, lots: list[dict],
                     state: "_FillsState | None" = None) -> list[dict]:
     """The lots the order that just filled was placed to close.
@@ -16492,8 +17252,10 @@ def _fills_own_lots(account: str, oid: str, lots: list[dict],
         return []
     S = _fills_state(state)
     entry = S.bracket_entry.get((account, oid))
+    sid = (S.close_sid.get((account, oid)) or ("", ""))[0]
     return [l for l in lots
-            if oid in (l.get("brackets") or ()) or (entry and l.get("oid") == entry)]
+            if oid in (l.get("brackets") or ()) or (entry and l.get("oid") == entry)
+            or (sid and l.get("sid") == sid)]
 
 
 def _fills_avg(lots: list[dict]) -> float | None:
@@ -16516,7 +17278,9 @@ def _fills_exit_kind(account: str, root: str, oid: str,
     if low.startswith("target"):
         return "target"
     if low.startswith("close") or low.startswith("exit"):
-        return "close"
+        # A Close that answered a CLOSESTRATEGY this app wrote because the
+        # signal's deadline came says so: "expiry", not just "close".
+        return (_fills_state(state).close_sid.get((account, oid)) or ("", ""))[1] or "close"
     if low.startswith("entry"):
         return "reverse"
     return "manual" if not name else low
@@ -16524,10 +17288,16 @@ def _fills_exit_kind(account: str, root: str, oid: str,
 
 def _fills_cut_row(account: str, root: str, instrument: str, pieces: list[dict],
                    exit_price: float, oid: str, stamp: float,
-                   state: "_FillsState | None" = None) -> dict:
+                   state: "_FillsState | None" = None, fifo_extra: float = 0.0) -> dict:
     """One trade row for the lots a closing fill just took out. A later
     partial fill of the SAME closing order (NinjaTrader fills a 3-lot stop
-    as 2 then 1) joins the row it started instead of cutting another."""
+    as 2 then 1) joins the row it started instead of cutting another.
+
+    `fifo_extra` is what NinjaTrader's first-in-first-out arithmetic books
+    for this fill beyond what these lots made, in price × size (see
+    _fills_cash). Kept on the row in dollars as `nt_delta` when it is not
+    zero: the row's P&L is its own entry and exit; `nt_delta` only says how
+    NinjaTrader's realized will differ, so the money can find the row."""
     global _pnl_dirty
     S = _fills_state(state)
     qty = sum(p["qty"] for p in pieces)
@@ -16560,6 +17330,8 @@ def _fills_cut_row(account: str, root: str, instrument: str, pieces: list[dict],
         row = None
     pv = _point_value(root)
     gross = ((exit_vwap - entry) * side * qty * pv) if pv else None
+    nt_delta = round((float(row.get("nt_delta") or 0.0) if row is not None else 0.0)
+                     + (fifo_extra * pv if pv else 0.0), 2)
     rate = S.comm.get((account, root))
     exit_comm = (rate * qty) if rate else 0.0
     est = (gross + cost - exit_comm) if gross is not None else cost - exit_comm
@@ -16567,6 +17339,10 @@ def _fills_cut_row(account: str, root: str, instrument: str, pieces: list[dict],
         row["entry"], row["exit"] = round(entry, 6), round(exit_vwap, 6)
         row["pnl"], row["approx"] = round(est, 2), gross is None
         row["gross"] = round(gross, 2) if gross is not None else None
+        if abs(nt_delta) >= 0.005 and gross is not None:
+            row["nt_delta"] = nt_delta
+        else:
+            row.pop("nt_delta", None)
         if S.live:
             _pnl_dirty = True
             logger.info(f"FILLS  {account} {root} {row['side']} +{sum(p['qty'] for p in pieces)} "
@@ -16591,6 +17367,8 @@ def _fills_cut_row(account: str, root: str, instrument: str, pieces: list[dict],
         "cost": round(cost, 4),
         "gross": round(gross, 2) if gross is not None else None,
     }
+    if abs(nt_delta) >= 0.005 and gross is not None:
+        row["nt_delta"] = nt_delta
     if role:
         row["role"] = role
     if S.sink is not None:
@@ -16729,7 +17507,7 @@ def _fills_rows_fit(account: str, rows: list[dict], pool: float) -> bool:
     if any(r.get("gross") is None for r in rows):
         return True
     qty = sum(abs(int(r.get("qty") or 0)) or 1 for r in rows)
-    comm = round(sum(float(r["gross"]) for r in rows) - pool, 2)
+    comm = round(sum(_fills_cash_gross(r) for r in rows) - pool, 2)
     return -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * qty
 
 
@@ -16769,12 +17547,44 @@ def _fills_pool_overshoots(account: str, rows: list[dict], pool: float) -> bool:
         return True
     gross, qty = 0.0, 0
     for r in rows:
-        g = r.get("gross")
+        g = _fills_cash_gross(r)
         if g is None:
             return False          # a position adopted at a restart: nothing to compare
-        gross += float(g)
+        gross += g
         qty += abs(int(r.get("qty") or 0))
     return abs(pool - gross) > FILLS_MAX_COMM_PER_SIDE * 2 * max(qty, 1) + 1.0
+
+
+def _fills_entry_fee_unread(account: str, rows: list[dict], pool: float) -> bool:
+    """Is there a commission in this realized move that these rows do not
+    owe — an entry whose fill line the tail has not read yet?
+
+    The bridge pushes the account's realized the instant a fill books; the
+    fill's own log line is read up to a second later. An entry that fills
+    in the same second as these exits has paid its commission out of this
+    move while its lot does not exist here yet, so there is nothing to
+    park the fee on: handed over now, the exits pay it between them (every
+    row out by a share of $2.18) and the trade that owes it reads $2.18
+    better than it was when it closes. What the rows owe is known exactly —
+    their exits' commission, plus their entries' where not yet parked —
+    and commissions come in whole contracts: a remainder that is a whole
+    number of this account's per-contract rate is an entry on its way."""
+    owed = total = 0.0
+    for r in rows:
+        g, rate = _fills_cash_gross(r), _fills_comm.get((account, r.get("symbol")))
+        if g is None or not rate:
+            return False
+        q = abs(int(r.get("qty") or 0)) or 1
+        owed += rate * q + max(0.0, rate * q + float(r.get("cost") or 0.0))
+        total += g
+    extra = round(total - pool - owed, 2)
+    if extra < 0.2:
+        return False
+    for rate in {v for (a, _r), v in _fills_comm.items() if a == account and v}:
+        k = round(extra / rate)
+        if 1 <= k <= 40 and abs(extra - k * rate) <= 0.03:
+            return True
+    return False
 
 
 def _fills_split_by_fills(account: str, rows: list[dict], pool: float) -> bool:
@@ -16792,19 +17602,30 @@ def _fills_split_by_fills(account: str, rows: list[dict], pool: float) -> bool:
     if any(g is None for g in gross):
         return False
     qtys = [abs(int(r.get("qty") or 0)) or 1 for r in rows]
-    comm = round(sum(float(g) for g in gross) - pool, 2)
+    comm = round(sum(_fills_cash_gross(r) for r in rows) - pool, 2)
     if not -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * sum(qtys):
         return False
-    want = [(_fills_comm.get((account, r.get("symbol"))) or 0.0) * q
-            for r, q in zip(rows, qtys)]
-    if sum(want) > 0:
+    # What each row owes of it: its exit's commission, plus its ENTRY's
+    # wherever that has not been parked on it yet — a trade that went in
+    # and out inside this one window (a stop-out a second after the fill)
+    # has both sides in this move, the rows beside it only their exits.
+    # Shared by contracts alone, the quick stop-out's entry fee was spread
+    # over its neighbours: every row out by a fraction of $2.18, the total
+    # right (found by the random end-to-end sessions).
+    want = []
+    for r, q in zip(rows, qtys):
+        rate = _fills_comm.get((account, r.get("symbol"))) or 0.0
+        parked = -float(r.get("cost") or 0.0)
+        want.append(rate * q + max(0.0, rate * q - parked) if rate else 0.0)
+    if all(w > 0 for w in want):
         shares = [comm * w / sum(want) for w in want]
     else:
         shares = [comm * q / sum(qtys) for q in qtys]
     for r, g, share in zip(rows, gross, shares):
         r["pnl"] = round(float(g) - share + float(r.get("cost") or 0.0), 2)
         r["approx"] = False
-    target = round(pool + sum(float(r.get("cost") or 0.0) for r in rows), 2)
+    target = round(pool - sum(float(r.get("nt_delta") or 0.0) for r in rows)
+                   + sum(float(r.get("cost") or 0.0) for r in rows), 2)
     residual = round(target - sum(r["pnl"] for r in rows), 2)
     if abs(residual) >= 0.005:
         big = max(rows, key=lambda r: abs(float(r.get("gross") or 0.0)))
@@ -16873,6 +17694,12 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
                 pool += rate * q
                 park.append((lot, rate * q))
         rows = [r for _, r in waiting]
+        if age < FILLS_PARK_HOLD_S and _fills_entry_fee_unread(account, rows, pool):
+            # An entry filled in this same move and its line is not read
+            # yet: wait a poll for its lot, so its fee is parked on IT
+            # (above) and the exits are paid what the exits made.
+            _fills_money[account] = pend[-16:]
+            return False
         if age < FILLS_POOL_HOLD_S and _fills_pool_overshoots(account, rows, pool):
             # More closed than these rows account for: wait for the row
             # whose exit line the tail has not reached yet. Only a tail
@@ -16902,7 +17729,10 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
         if len(rows) == 1:
             r = rows[0]
-            r["pnl"] = round(pool + float(r.get("cost") or 0.0), 2)
+            # NinjaTrader's dollars for this exit, less what its first-in-
+            # first-out pairing put there that this row's own entry did not
+            # make: the row's own gross, minus the commission actually paid.
+            r["pnl"] = round(pool - float(r.get("nt_delta") or 0.0) + float(r.get("cost") or 0.0), 2)
             r["approx"] = False
         elif not _fills_split_by_fills(account, rows, pool):
             # Reached only with a row that has no price-based gross (a
@@ -17008,6 +17838,123 @@ def _fills_reconcile_book(account: str, shape: dict[str, int], row: dict, ts: fl
 
 
 FILLS_BOOK_GRACE_S = 6.0       # lots and the snapshot may disagree this long (tail lag)
+FILLS_ADOPT_WINDOW_S = 45.0    # a restart's replay of the log may replace the saved lots this long after it ran
+_fills_replayed: tuple | None = None    # (replay state, when, accounts already looked at) — set by the restart's replay
+
+
+def _fills_replay_pending(account: str, now: float | None = None) -> bool:
+    """Is a restart's replay of NinjaTrader's log still on its way for this
+    account — running, or finished and not yet taken up? While it is, lots
+    that disagree with the book are not re-seeded from the snapshot: the
+    replay knows which strategy's lot is the one still open, the snapshot
+    only knows how many contracts there are."""
+    th = _pnl_recovery_thread
+    if th is not None and th.is_alive():
+        return True
+    rep = _fills_replayed
+    now = time.time() if now is None else now
+    return bool(rep and account not in rep[2] and now - rep[1] <= FILLS_ADOPT_WINDOW_S)
+
+
+def _fills_stage_replay(S: "_FillsState") -> None:
+    """A replay of the session in progress has just been written to the
+    record. Two things follow for the live engine, which reads the same log
+    a beat behind:
+
+    * every execution the replay turned into a row is DONE — handed the
+      same line a moment later, the live engine must not cut a second row
+      for it (found end to end: a close filled as the restart's replay ran,
+      and the day carried the trade twice plus an "unseen" row cancelling
+      one of them);
+    * the lots as the log leaves them are offered to the poll loop
+      (_fills_adopt_replay), since a fill skipped that way never reached
+      the live lots."""
+    global _fills_replayed
+    for xid, stamp in list(S.seen.items()):
+        _fills_seen_xids.setdefault(xid, stamp)
+    while len(_fills_seen_xids) > 4096:
+        _fills_seen_xids.popitem(last=False)
+    _fills_replayed = (S, time.time(), set())
+
+
+def _fills_adopt_replay(account: str, shape: dict[str, int], ts: float) -> int:
+    """After a restart: take the open lots as NinjaTrader's log leaves them.
+
+    The lots this app saved are from the moment it stopped. What filled
+    while it was down is in the log — and the replay that reads the missed
+    trades back into the record (_pnl_recover_session) ends holding exactly
+    the lots still open: whose entry each is, its price, its bracket's
+    order ids, its strategy id. Without this a stack that lost one strategy
+    while the app was down came back as ONE lot at NinjaTrader's average
+    price named "A + B" (the snapshot knows only the size), and the trade
+    still open was logged, when it closed, with an entry it never had.
+
+    Per contract, and only where the replay's lots add up to what
+    NinjaTrader shows held right now — a log that does not reach back to
+    the entry, or a fill since the replay ran, leaves the usual snapshot
+    rules in charge. Entry commissions already parked on a saved lot stay
+    with that lot. Runs on the poll loop. Returns the lots taken."""
+    global _fills_replayed, _fills_dirty
+    rep = _fills_replayed
+    if rep is None:
+        return 0
+    S, when, looked = rep
+    if account in looked:
+        return 0
+    looked.add(account)
+    if time.time() - when > FILLS_ADOPT_WINDOW_S:
+        _fills_replayed = None
+        return 0
+    for live_map, replay_map in ((_fills_oid_label, S.oid_label), (_fills_oid_sid, S.oid_sid),
+                                 (_fills_bracket_owner, S.bracket_owner), (_fills_bracket_entry, S.bracket_entry),
+                                 (_fills_bracket_claims, S.bracket_claims)):
+        for k, v in replay_map.items():
+            if k[0] == account:
+                live_map.setdefault(k, v)
+    taken = 0
+    roots = {r for (a, r) in S.lots if a == account} | {r for (a, r) in _fills_lots if a == account} | set(shape)
+    for root in roots:
+        key = (account, root)
+        new = [dict(l) for l in S.lots.get(key) or [] if int(l["qty"])]
+        if sum(int(l["qty"]) for l in new) != shape.get(root, 0):
+            continue
+        old = _fills_lots.get(key) or []
+        if [(l.get("oid"), int(l["qty"])) for l in old] == [(l.get("oid"), int(l["qty"])) for l in new]:
+            continue
+        parked = {l.get("oid"): (float(l.get("cost") or 0.0), abs(int(l["qty"]))) for l in old if l.get("oid")}
+        rate = _fills_comm.get(key) or 0.0
+        for l in new:
+            if l.get("oid") in parked:
+                cost, was = parked[l.get("oid")]
+                l["cost"] = round(cost * abs(int(l["qty"])) / was, 4) if was else 0.0
+            else:
+                # An entry this run never saw fill: its commission is paid
+                # (it is in the balance) and belongs on the lot, at the
+                # rate this account is known to pay.
+                l["cost"] = round(-rate * abs(int(l["qty"])), 4)
+            if l.get("brackets"):
+                l["brackets"] = list(l["brackets"])
+        _fills_mismatch.pop(key, None)
+        if new:
+            _fills_lots[key] = new
+            _fills_cash[key] = [list(x) for x in S.cash.get(key) or []]
+            meta = _pnl_open_meta.setdefault(key, {"strategies": [], "ts": None, "avg": None, "cost": 0.0})
+            meta["ts"] = min(l["ts"] for l in new)
+            meta["avg"] = _fills_avg(new)
+            meta["side"] = 1 if new[0]["qty"] > 0 else -1
+            meta["strategies"] = list(dict.fromkeys(
+                s for l in new for s in (l.get("strategy") or "").split(" + ") if s))
+        else:
+            _fills_lots.pop(key, None)
+            _fills_cash.pop(key, None)
+            _pnl_open_meta.pop(key, None)
+        taken += len(new)
+        logger.info(f"FILLS  {account} {root}: open lots taken from NinjaTrader's log after the restart — "
+                    + (", ".join(f"{l.get('strategy') or 'Manual'} {int(l['qty']):+d} @ {float(l['price']):g}"
+                                 for l in new) or "flat"))
+    if taken or roots:
+        _fills_dirty = True
+    return taken
 _fills_mismatch: dict[tuple[str, str], float] = {}   # (account, ROOT) -> since when they disagree
 
 
@@ -17038,6 +17985,9 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
             continue
         lots = _fills_lots.get(key) or []
         snapshot_sourced = bool(lots) and all(not l.get("oid") for l in lots)
+        if _fills_replay_pending(account):
+            _fills_mismatch[key] = ts - FILLS_BOOK_GRACE_S - 1      # then judged at once, as at any boot
+            continue
         since = _fills_mismatch.setdefault(key, ts)
         # Every lot waits out the grace — the one adopted from a snapshot
         # too. The bridge shows an exit a second before the tail reads
@@ -17049,6 +17999,7 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
         if ts - since < FILLS_BOOK_GRACE_S:
             continue
         _fills_mismatch.pop(key, None)
+        _fills_cash.pop(key, None)          # NinjaTrader's view is re-derived from the lots at the next fill
         if not want:
             _fills_lots.pop(key, None)
             _ledger_prune_flat(account, root)
@@ -17101,9 +18052,18 @@ def _fills_replay_line(line: str, S: "_FillsState") -> None:
     if w:
         _fills_note_oif(w["oif"], stamp, S)
         return
+    cs = _NT_CLOSESTRATEGY_RE.search(line)
+    if cs:
+        _fills_note_close_ask(cs["acct"], cs["sid"], stamp, S)
+        return
+    u = _NT_UNKNOWN_SID_RE.search(line)
+    if u:
+        _fills_drop_close_ask(u["sid"], S)
+        return
     o = _NT_ORDER_STATE_RE.search(line)
     if o:
         _fills_bind_bracket(o["acct"], o["oid"], o["name"], o["action"], o["instr"], stamp, S)
+        _fills_bind_close(o["acct"], o["oid"], o["name"], o["action"], o["instr"], int(o["qty"]), stamp, S)
         book = S.orders.setdefault((o["acct"], _alias_root(o["instr"]).upper()), {})
         book[o["oid"]] = (o["name"], o["state"], stamp, int(o["qty"]), o["action"])
         if o["name"] == "Entry":
@@ -17219,23 +18179,170 @@ def _fills_repoint_rows(date: str, trades: list[dict]) -> None:
             _fills_last_row[key] = (oid, t)
 
 
+def _pnl_rows_agree(old: dict, new: dict) -> bool:
+    """Does the log tell the same story as a recorded row — the same
+    strategy, entry and exit, opened at the same moment, and dollars its
+    own prices allow (gross, less at most both sides' commission)? A row
+    that agrees keeps the dollars NinjaTrader gave it; one that does not
+    was matched to the wrong entry (rows were closed oldest-first until
+    1.0.6) or paid another trade's money, and yields to the log."""
+    if (old.get("strategy") or "") != (new.get("strategy") or ""):
+        return False
+    for k in ("entry", "exit"):
+        x, y = old.get(k), new.get(k)
+        if (x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-6):
+            return False
+    x, y = old.get("opened_ts"), new.get("opened_ts")
+    if x is not None and y is not None and abs(float(x) - float(y)) > 2.0:
+        return False
+    g = new.get("gross")
+    if g is not None:
+        qty = abs(int(new.get("qty") or 0)) or 1
+        pnl = float(old.get("pnl") or 0.0)
+        if not float(g) - FILLS_MAX_COMM_PER_SIDE * 2 * qty - 1.0 <= pnl <= float(g) + 1.0:
+            return False
+    return True
+
+
+def _pnl_pair_twins(old: list[dict], new: list[dict]) -> dict[int, dict]:
+    """Each recorded row's rebuilt copy, one to one: id(old row) -> the
+    rebuilt row of the same close. Two same-size exits on one contract in
+    the same second (two strategies stopped by one spike; 15:55:00, when
+    most signals expire together) are told apart by which pair agrees,
+    then by exit price, then by time."""
+    free = list(new)
+    out: dict[int, dict] = {}
+    for rank in (_pnl_rows_agree,
+                 lambda o, n: o.get("exit") == n.get("exit"),
+                 lambda o, n: True):
+        for o in old:
+            if id(o) in out:
+                continue
+            cands = [n for n in free if _pnl_rows_twin(n, o) and rank(o, n)]
+            if cands:
+                n = min(cands, key=lambda n: abs(float(n.get("ts") or 0) - float(o.get("ts") or 0)))
+                out[id(o)] = n
+                free = [x for x in free if x is not n]
+    return out
+
+
+def _pnl_rebuild_keep(old_acct: list[dict], rows: list[dict], live: bool, now: float,
+                      cover: tuple[float, float]) -> tuple[list[dict], list[dict], int]:
+    """One account's recorded rows against the rows its log gives.
+    Returns (recorded rows that stand, rebuilt rows that go in, how many
+    rows stand only because they are too young to judge yet).
+
+    A recorded row stands when
+      * it is younger than FILLS_REBUILD_LIVE_KEEP_S in the session in
+        progress (it may still be waiting for NinjaTrader's dollars);
+      * the log cannot see it — no rebuilt copy, and it closed before the
+        log's first line or after its last (NinjaTrader keeps no log for
+        the evening a session opened on, say); or
+      * the log agrees with it (_pnl_rows_agree) and its dollars came in
+        cleanly — it keeps the exact amount NinjaTrader booked.
+    Every other row — matched to the wrong entry, an estimate, money
+    handed on `late`, a settle-up IOU — is replaced by the log's."""
+    real = [t for t in old_acct if not t.get("unseen")]
+    pair = _pnl_pair_twins(real, rows)
+    own: list[dict] = []
+    gone: set[int] = set()
+    waiting = 0
+    for t in real:
+        tw = pair.get(id(t))
+        ts = float(t.get("ts") or 0)
+        if live and now - ts <= FILLS_REBUILD_LIVE_KEEP_S:
+            keep = True
+            if tw is not None and not _pnl_rows_agree(t, tw):
+                waiting += 1            # the log reads it differently; the next rebuild will say so
+        elif tw is None:
+            keep = not (cover[0] - 2.0 <= ts <= cover[1] + 2.0)
+        else:
+            exact = t.get("fills") and not t.get("late") and not t.get("approx")
+            keep = bool(exact) and _pnl_rows_agree(t, tw)
+            if keep:
+                # What only this build knows about the same close.
+                for k in ("exit_kind", "nt_delta"):
+                    if tw.get(k) is not None:
+                        t[k] = tw[k]
+                    elif k == "nt_delta":
+                        t.pop(k, None)
+        if keep:
+            own.append(t)
+            if tw is not None:
+                gone.add(id(tw))
+    return own, [r for r in rows if id(r) not in gone], waiting
+
+
+def _pnl_rebuild_price(acct: str, rows: list[dict], net: float | None) -> bool | None:
+    """Give rebuilt rows their dollars: each its own gross, less its share
+    of the commission the account actually paid — what NinjaTrader booked
+    for these fills (first-in-first-out, see _fills_cash) minus what the
+    balance moved. Shared by the learned per-contract rate of each market
+    where known (an NQ and an MNQ leg are not charged alike), by contracts
+    otherwise. True when the rows now add up to `net`; None when there is
+    nothing to hold them to (no balance for the day, or a row with no
+    price-based gross) and they keep their estimates; False when the
+    balance is not what these fills made."""
+    if not rows:
+        return True
+    contracts = sum(int(r["qty"]) for r in rows)
+    if net is None or not contracts or any(r.get("gross") is None for r in rows):
+        return None
+    booked = sum(_fills_cash_gross(r) for r in rows)
+    comm_total = round(booked - net, 2)
+    if not -1.0 <= comm_total <= FILLS_REBUILD_MAX_COMM * contracts * 2:
+        return False
+    comm_total = max(comm_total, 0.0)
+
+    def rate(root: str) -> float:
+        # This account's learned rate for the market; failing that, what the
+        # other accounts here pay for it (the middle one) — the same broker
+        # schedule, and a far better guess than "every contract costs alike".
+        mine = _fills_comm.get((acct, root))
+        if mine:
+            return mine
+        others = sorted(v for (_a, r), v in _fills_comm.items() if r == root and v)
+        return others[len(others) // 2] if others else 0.0
+    want = [rate(r["symbol"]) * int(r["qty"]) for r in rows]
+    weights = want if all(w > 0 for w in want) else [float(int(r["qty"])) for r in rows]
+    total = sum(weights)
+    for r, w in zip(rows, weights):
+        r["pnl"] = round(float(r["gross"]) - comm_total * w / total, 2)
+        r["approx"] = False
+    target = round(net - sum(float(r.get("nt_delta") or 0.0) for r in rows), 2)
+    residual = round(target - sum(r["pnl"] for r in rows), 2)
+    if abs(residual) >= 0.005:
+        rows[-1]["pnl"] = round(rows[-1]["pnl"] + residual, 2)
+    return True
+
+
 def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = False) -> dict:
     """Rebuild one session's trade rows from NinjaTrader's log. Returns a
-    report; writes the record only when at least one row was rebuilt.
+    report; writes the record only when the log produced rows.
 
-    `live`: this is the session in progress. Rows the live fills engine
-    cut itself and settled exactly are kept (a rebuilt twin — same
-    account, market, side, size and exit second — is dropped in its
-    favour); a live row whose dollars came `late` or were split (≈) did
-    not get them cleanly and yields to its twin. Only the rows the
-    snapshot engine left behind earlier in the session are replaced
-    otherwise. Rows younger than FILLS_REBUILD_LIVE_KEEP_S are never
-    touched: they may still be waiting for NinjaTrader's dollars. The
-    dollars are reconciled over the rows that end up in the record, so a
-    kept live row's exact P&L is taken out of what the rebuilt rows must
-    explain."""
+    The log is replayed through the fills engine in a state of its own:
+    every exit closes the entry it belongs to (its own stop or target, the
+    Close a CLOSESTRATEGY asked for), named from the order file's echo.
+    Then, account by account, the recorded rows are held against the
+    result (_pnl_rebuild_keep): a row the log agrees with keeps the exact
+    dollars NinjaTrader gave it; a row matched to the wrong entry, an
+    estimate, a `late` hand-on or an `unseen` IOU is replaced; a row the
+    log cannot see (it closed before the log's first line) stands. The
+    replacements are priced so the account's day still adds up to its
+    recorded balance (_pnl_rebuild_price).
+
+    An account whose balance the log cannot explain — the log starts
+    after the session did, or trades were deliberately taken out of the
+    day — is left exactly as recorded when the record adds up on its own
+    (`as_recorded` in the report); only a record that did not add up
+    either gets estimates and an `unseen` row for the difference.
+
+    `live`: this is the session in progress. Rows younger than
+    FILLS_REBUILD_LIVE_KEEP_S are never touched: they may still be
+    waiting for NinjaTrader's dollars."""
     global _pnl_dirty
-    report = {"date": date, "rows": 0, "replaced": [], "kept": [], "unseen": 0, "note": ""}
+    report = {"date": date, "rows": 0, "changed": 0, "waiting": 0, "replaced": [], "kept": [],
+              "as_recorded": [], "unseen": 0, "note": ""}
     if lines is None:
         lines = _nt_log_lines_for(date)
     if lines is None:
@@ -17265,41 +18372,22 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
             logger.warning(f"PNL REBUILD  {date}: line skipped — {exc}")
     rebuilt = S.sink
     if not rebuilt:
+        if live:
+            _fills_stage_replay(S)
         report["note"] = "no fills for a tracked account in this session's log"
         report["kept"] = sorted({t.get("account") for t in old_rows if t.get("account")})
         return report
     by_acct: dict[str, list[dict]] = {}
     for r in rebuilt:
         by_acct.setdefault(r["account"], []).append(r)
+    stamps = [x for x in (_nt_log_stamp_ms(lines[0]), _nt_log_stamp_ms(lines[-1])) if x is not None]
+    cover = (min(stamps), max(stamps)) if stamps else (0.0, 0.0)
     kept = [t for t in old_rows if t.get("account") not in by_acct]
-    own: list[dict] = []
-    if live:
-        now = time.time()
-        twin = _pnl_rows_twin
-        for t in old_rows:
-            if t.get("account") not in by_acct:
-                continue
-            young = now - float(t.get("ts") or 0) <= FILLS_REBUILD_LIVE_KEEP_S
-            # A live row is exact only when its dollars came in cleanly:
-            # one that got them `late` (handed on by the settle-up) or
-            # split (≈) is what a rebuild is for, and yields to its twin
-            # — unless it is young enough to still be waiting for them.
-            exact = t.get("fills") and not t.get("late") and not t.get("approx")
-            # An `unseen` row is the settle-up's IOU for money with no
-            # trade behind it — the very thing the log can now name. It
-            # is never kept, however young, or the replay's real rows
-            # would be added on top of it and the day would count the
-            # same money twice.
-            if (young or exact) and not t.get("unseen"):
-                own.append(t)
-        for acct, rows in list(by_acct.items()):
-            rows[:] = [r for r in rows if not any(twin(r, o) for o in own)]
-            if not rows:
-                del by_acct[acct]
-        kept.extend(own)
+    now = time.time()
     final: list[dict] = []
     rebuilt_ids: set[int] = set()
-    for acct, rows in by_acct.items():
+    for acct, rows in list(by_acct.items()):
+        old_acct = [t for t in old_rows if t.get("account") == acct]
         a = acct_days.get(acct) or {}
         if live:
             # An account that joined mid-session under the old rule has
@@ -17307,34 +18395,60 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
             # are in the log, so give the day its real baseline first.
             _pnl_rebase_late_joiner(acct, a)
         start, last, adj = a.get("start"), a.get("last"), float(a.get("adj") or 0.0)
-        net = (round(last - start - adj, 2)
-               if isinstance(start, (int, float)) and isinstance(last, (int, float)) else None)
-        if net is not None:
-            # What the kept live rows already account for is not for the
-            # rebuilt rows to explain.
-            net = round(net - sum(float(o.get("pnl") or 0.0) for o in own
-                                  if o.get("account") == acct), 2)
-        contracts = sum(int(r["qty"]) for r in rows)
-        gross_sum = sum(float(r["gross"] if r.get("gross") is not None else r["pnl"]) for r in rows)
+        day_net = (round(last - start - adj, 2)
+                   if isinstance(start, (int, float)) and isinstance(last, (int, float)) else None)
+        # Which recorded rows stand: the ones too young to judge, the ones
+        # the log cannot see at all, and the ones the log agrees with —
+        # same exit, same entry, same strategy, dollars within a commission
+        # of their prices. Every other row yields to what the log says.
+        own, rows, waiting = _pnl_rebuild_keep(old_acct, rows, live, now, cover)
+        report["waiting"] += waiting
+        # Entries still open when the log ends have paid their commission —
+        # it is in the balance — but that money is theirs, due on the row
+        # they will close into, not on the rows closed so far. (Charged to
+        # those, a trade read $2.18 short and the one still open came in
+        # `late` by the same amount when it closed.) What is parked on the
+        # live lot where there is one, the account's learned rate otherwise.
+        open_cost = 0.0
+        for (a2, root), lots in S.lots.items():
+            if a2 != acct:
+                continue
+            parked = ({l.get("oid"): (float(l.get("cost") or 0.0), abs(int(l["qty"])))
+                       for l in _fills_lots.get((a2, root)) or [] if l.get("oid")} if live else {})
+            rate = _fills_comm.get((a2, root)) or 0.0
+            for l in lots:
+                q = abs(int(l["qty"]))
+                cost, was = parked.get(l.get("oid"), (None, 0))
+                open_cost += (cost * q / was) if cost is not None and was else -rate * q
+        # What the rows that stand account for is not for the rebuilt rows
+        # to explain — in NinjaTrader's dollars, which for a row whose exit
+        # was not the oldest lot's include its `nt_delta`.
+        booked_by = lambda rows_: sum(float(o.get("pnl") or 0.0) + float(o.get("nt_delta") or 0.0) for o in rows_)
+        net = None if day_net is None else round(day_net - booked_by(own) - open_cost, 2)
         for r in rows:
             r.pop("cost", None)
-        if net is not None and contracts and all(r.get("gross") is not None for r in rows):
-            comm_total = round(gross_sum - net, 2)
-            if -1.0 <= comm_total <= FILLS_REBUILD_MAX_COMM * contracts * 2:
-                rate = max(comm_total, 0.0) / (contracts * 2)
-                for r in rows:
-                    r["pnl"] = round(float(r["gross"]) - rate * int(r["qty"]) * 2, 2)
-                    r["approx"] = False
-                residual = round(net - sum(r["pnl"] for r in rows), 2)
-                if abs(residual) >= 0.005:
-                    rows[-1]["pnl"] = round(rows[-1]["pnl"] + residual, 2)
-            else:
-                # The fills do not explain the money: commissions at the
-                # learned rate, the rest as an unseen row.
-                for r in rows:
-                    rate = _fills_comm.get((acct, r["symbol"])) or 0.0
-                    r["pnl"] = round(float(r["gross"]) - rate * int(r["qty"]) * 2, 2)
-                    r["approx"] = True
+        priced = _pnl_rebuild_price(acct, rows, net)
+        if priced is False:
+            old_sum = round(booked_by(old_acct), 2)
+            if old_acct and day_net is not None and abs(old_sum - (day_net - open_cost)) <= 0.01:
+                # The log does not explain this account's dollars (it starts
+                # after the session did, or trades were taken out of this
+                # day on purpose) and the record as it stands does: leave it
+                # exactly as recorded rather than trade rows that add up for
+                # rows that do not.
+                kept.extend(old_acct)
+                report["as_recorded"].append(acct)
+                del by_acct[acct]
+                continue
+            # The fills do not explain the money and neither did the
+            # record: commissions at the learned rate, the rest as an
+            # unseen row, so the day still adds up.
+            for r in rows:
+                rate = _fills_comm.get((acct, r["symbol"])) or 0.0
+                r["pnl"] = round(float(r["gross"] if r.get("gross") is not None else r["pnl"])
+                                 - rate * int(r["qty"]) * 2, 2)
+                r["approx"] = True
+            if net is not None and rows:
                 gap = round(net - sum(r["pnl"] for r in rows), 2)
                 if abs(gap) >= 0.005:
                     rows.append({"ts": round(rows[-1]["ts"] + 0.001, 3), "account": acct,
@@ -17342,9 +18456,11 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
                                  "entry": None, "opened_ts": None, "pnl": gap,
                                  "approx": True, "unseen": True})
                     report["unseen"] += 1
+        kept.extend(own)
         final.extend(rows)
         rebuilt_ids.update(id(r) for r in rows)
         report["replaced"].append(acct)
+        report["changed"] += len(rows)
     report["kept"] = sorted({t.get("account") for t in kept if t.get("account")})
     final.extend(kept)
     final.sort(key=lambda t: float(t.get("ts") or 0))
@@ -17387,12 +18503,17 @@ def _pnl_rebuild_day(date: str, lines: list[str] | None = None, live: bool = Fal
             # The live engine still holds references to rows this just
             # replaced; money settling on those would land on dead dicts.
             _fills_repoint_rows(date, day["trades"])
+            # And it must not cut a second row for a fill this replay has
+            # just written one for (the tail reads the log a beat behind).
+            _fills_stage_replay(S)
         _pnl_dirty = True
         if date[:7] != _pnl_hot_month:
             _pnl_unflushed[date[:7]] = days      # written by the next _pnl_save
-    logger.info(f"PNL REBUILD  {date}: {len(rebuilt)} row(s) from NinjaTrader's log for "
-                f"{', '.join(sorted(by_acct))}" + (f"; kept as recorded: {', '.join(report['kept'])}"
-                                                    if report["kept"] else ""))
+    logger.info(f"PNL REBUILD  {date}: {len(rebuilt)} trade(s) in NinjaTrader's log, "
+                f"{report['changed']} row(s) rewritten"
+                + (f" for {', '.join(sorted(by_acct))}" if by_acct else "")
+                + (f"; left as recorded (the log does not account for the balance): "
+                   f"{', '.join(report['as_recorded'])}" if report["as_recorded"] else ""))
     return report
 
 
@@ -17454,9 +18575,50 @@ def _pnl_backup_shard(month: str) -> str | None:
 _pnl_rebuild_lock = threading.Lock()     # one rebuild at a time (a double-click must not interleave two)
 
 
-def _pnl_rebuild_range(frm: str, to: str) -> tuple[bool, str, list[dict]]:
+def _nt_log_first_date() -> str | None:
+    """The earliest calendar day NinjaTrader still has a log file for
+    (YYYY-MM-DD), or None when its log folder is not in view."""
+    log_dir = _nt_log_dir()
+    if not log_dir:
+        return None
+    try:
+        tags = sorted(m.group(1) for m in (re.match(r"log\.(\d{8})\.\d+\.txt$", f)
+                                           for f in os.listdir(log_dir)) if m)
+    except OSError:
+        return None
+    for tag in tags:
+        try:
+            return datetime.strptime(tag, "%Y%m%d").strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _pnl_rebuild_span() -> tuple[str, str] | None:
+    """Every session a REBUILD can reach: from the first day NinjaTrader
+    still has a log for to the session in progress (or today)."""
+    first = _nt_log_first_date()
+    if not first:
+        return None
+    last = get_session_id() or datetime.now(ET).strftime("%Y-%m-%d")
+    if last < first:
+        last = first
+    floor = (datetime.strptime(last, "%Y-%m-%d") - timedelta(days=FILLS_REBUILD_MAX_DAYS - 1)).strftime("%Y-%m-%d")
+    return max(first, floor), last
+
+
+def _pnl_rebuild_range(frm: str = "", to: str = "") -> tuple[bool, str, list[dict]]:
     """Rebuild every session from `frm` to `to` (inclusive) from
-    NinjaTrader's log. The month files are backed up first."""
+    NinjaTrader's log — or, with no dates, every session NinjaTrader still
+    has a log for, today's included. The month files are backed up first."""
+    if not _nt_log_dir():
+        return False, ("NinjaTrader's log folder is not reachable from here — the output "
+                       "directory must be NinjaTrader's incoming folder on this machine"), []
+    if not frm and not to:
+        span = _pnl_rebuild_span()
+        if not span:
+            return False, "NinjaTrader has no log files to rebuild from", []
+        frm, to = span
     try:
         d0 = datetime.strptime(frm, "%Y-%m-%d").date()
         d1 = datetime.strptime(to, "%Y-%m-%d").date()
@@ -17466,15 +18628,11 @@ def _pnl_rebuild_range(frm: str, to: str) -> tuple[bool, str, list[dict]]:
         d0, d1 = d1, d0
     if (d1 - d0).days + 1 > FILLS_REBUILD_MAX_DAYS:
         return False, f"at most {FILLS_REBUILD_MAX_DAYS} days per rebuild", []
-    if not _nt_log_dir():
-        return False, ("NinjaTrader's log folder is not reachable from here — the output "
-                       "directory must be NinjaTrader's incoming folder on this machine"), []
     if not _pnl_rebuild_lock.acquire(blocking=False):
         return False, "a rebuild is already running — wait for it to finish", []
     try:
         backed: set[str] = set()
         reports: list[dict] = []
-        rebuilt = 0
         live_date = get_session_id()
         d = d0
         while d <= d1:
@@ -17484,18 +18642,33 @@ def _pnl_rebuild_range(frm: str, to: str) -> tuple[bool, str, list[dict]]:
                 backed.add(date[:7])
             rep = _pnl_rebuild_day(date, live=(date == live_date))
             reports.append(rep)
-            rebuilt += rep["rows"]
             d += timedelta(days=1)
         _pnl_save(force=True)
     finally:
         _pnl_rebuild_lock.release()
-    days_done = sum(1 for r in reports if r["rows"])
+    read = sum(r["rows"] for r in reports)
+    done = [r for r in reports if r["rows"]]
     unseen = sum(r["unseen"] for r in reports)
-    msg = (f"rebuilt {rebuilt} trade row(s) over {days_done} session(s) from NinjaTrader's log"
-           + (f"; {unseen} gap(s) recorded as unseen" if unseen else ""))
-    if not rebuilt:
-        msg = "nothing rebuilt — " + "; ".join(sorted({r["note"] for r in reports if r["note"]}))
-    return bool(rebuilt), msg, reports
+    if not read:
+        return False, "nothing rebuilt — " + "; ".join(sorted({r["note"] for r in reports if r["note"]})), reports
+    changed = sum(r["changed"] for r in reports)
+    span = done[0]["date"] if len(done) == 1 else f"{done[0]['date']} to {done[-1]['date']}"
+    msg = (f"read {read} trade(s) back from NinjaTrader's log over {len(done)} session(s) ({span}): "
+           + (f"{changed} row(s) corrected, the rest already agreed" if changed
+              else "every row already agreed, nothing changed"))
+    left = [(r["date"], r["as_recorded"]) for r in reports if r.get("as_recorded")]
+    if left:
+        msg += ("; left exactly as recorded, because the log does not account for the balance: "
+                + ", ".join(f"{d} ({accts[0] if len(accts) == 1 else str(len(accts)) + ' accounts'})"
+                            for d, accts in left[:6]) + (" …" if len(left) > 6 else ""))
+    waiting = sum(r.get("waiting") or 0 for r in reports)
+    if waiting:
+        msg += (f"; {waiting} row(s) closed in the last {FILLS_REBUILD_LIVE_KEEP_S / 60:g} minutes were left "
+                "alone (their dollars may still be arriving) — rebuild again in a moment for those")
+    if unseen:
+        msg += f"; {unseen} gap(s) recorded as unseen"
+    logger.info(f"PNL REBUILD  {msg}")
+    return True, msg, reports
 
 
 def _fills_save(force: bool = False) -> None:
@@ -17511,6 +18684,7 @@ def _fills_save(force: bool = False) -> None:
                  for (a, r), lots in _fills_lots.items() if lots],
         "comm": [{"account": a, "root": r, "rate": v} for (a, r), v in _fills_comm.items()],
         "pv": dict(_fills_pv_seen),
+        "cash": [{"account": a, "root": r, "lots": book} for (a, r), book in _fills_cash.items() if book],
     }
     path = PNL_DIR / FILLS_OPEN_FILE
     try:
@@ -17536,7 +18710,8 @@ def _fills_load() -> int:
             lots = [{"qty": int(l["qty"]), "price": float(l["price"]), "ts": float(l["ts"]),
                      "strategy": str(l.get("strategy") or ""), "role": str(l.get("role") or ""),
                      "cost": float(l.get("cost") or 0.0), "oid": str(l.get("oid") or ""),
-                     "brackets": [str(b) for b in (l.get("brackets") or []) if b]}
+                     "brackets": [str(b) for b in (l.get("brackets") or []) if b],
+                     **({"sid": str(l["sid"])} if l.get("sid") else {})}
                     for l in ent["lots"] if int(l["qty"])]
         except (KeyError, TypeError, ValueError):
             continue
@@ -17559,6 +18734,14 @@ def _fills_load() -> int:
             _fills_comm[(str(ent["account"]), str(ent["root"]).upper())] = float(ent["rate"])
         except (KeyError, TypeError, ValueError):
             continue
+    for ent in doc.get("cash") or []:
+        try:
+            key = (str(ent["account"]), str(ent["root"]).upper())
+            book = [[int(q), float(px)] for q, px in ent["lots"] if int(q)]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if book and key in _fills_lots:
+            _fills_cash[key] = book
     for root, pv in (doc.get("pv") or {}).items():
         try:
             if float(pv) > 0:
@@ -17679,7 +18862,10 @@ def _pnl_observe(live: dict, now: float | None = None,
             _pnl_prev[name] = {"cash": cash, "shape": shape,
                                "realized": realized, "date": date}
             if prev is None:
-                if fills:
+                if fills and not recovering:
+                    # (When the log is about to be read back for this
+                    # restart, the replay — not the snapshot — says which
+                    # lots are still open: see _fills_adopt_replay.)
                     _fills_reconcile_book(name, shape, row, ts)
                 # First sight after boot: adopt what is already open as
                 # unattributed rather than pretending it just happened.
@@ -17720,6 +18906,8 @@ def _pnl_observe(live: dict, now: float | None = None,
                 # check that the lots still agree with the book. Without
                 # a realized figure (ATI alone reports none) the cash
                 # move is the dollars, as it is for the snapshot engine.
+                if _fills_replayed is not None:
+                    _fills_adopt_replay(name, shape, ts)
                 _fills_sync_book(name, shape, row, ts)
                 money = dreal if dreal is not None else (dcash if realized is None else None)
                 if _fills_assign_money(name, money, ts, date, day["trades"], shape):
@@ -18095,6 +19283,9 @@ def _pnl_month(month: str) -> dict:
             # (its log in view) or the snapshot diff (log not reachable).
             "engine": "fills" if _fills_active() else "snapshot",
             "nt_log": bool(_nt_log_dir()),
+            # The sessions REBUILD reaches: every one NinjaTrader still has
+            # a log for, [first, last] — None when its log is not in view.
+            "rebuild_span": _pnl_rebuild_span(),
             # Oldest month on record, so the UI can stop paging back at the
             # beginning instead of into empty months forever.
             "first_month": months[0] if months else None,
@@ -18648,6 +19839,7 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
             elif path == "/api/reset_pnl":
                 ok, msg = _web_run(_web_reset_pnl())
             elif path == "/api/pnl_rebuild":
+                # No dates: every session NinjaTrader still has a log for.
                 frm, to = str(data.get("from") or ""), str(data.get("to") or "")
                 ok, msg, _reports = _pnl_rebuild_range(frm, to)
             elif path == "/api/reconnect":
@@ -18906,6 +20098,11 @@ border-radius:8px;padding:8px 10px;font-size:12px}
 #feed div:last-child{border-bottom:0}
 #feed .t{color:var(--mute);flex-shrink:0}
 .empty{color:var(--mute);font-size:12px;padding:9px 2px;text-align:center}
+.pnote{font-size:12px;line-height:1.5;color:var(--dim);display:flex;gap:10px;align-items:flex-start}
+.pnote.hide{display:none}
+.pnote b{color:var(--fg,inherit);font-weight:600}
+.pnote .x{margin-left:auto;cursor:pointer;color:var(--mute);padding:0 4px}
+td.when{white-space:nowrap}
 
 #veil{position:fixed;inset:0;background:rgba(3,5,9,.8);display:none;z-index:60;
 padding:20px;overflow-y:auto;backdrop-filter:blur(3px)}
@@ -19144,12 +20341,13 @@ box-shadow:var(--shadow);max-width:280px}
     <div class="pmonth" id="pmTitle">&mdash;</div>
     <button class="sm" id="pmNext" title="next month">&rsaquo;</button>
     <button class="sm ghost" id="pmToday">TODAY</button>
-    <button class="sm ghost" id="pmRebuild" title="Rebuild this month's trade rows from NinjaTrader's own log (fills, prices, strategies)">REBUILD</button>
+    <button class="sm ghost" id="pmRebuild" title="Re-read every session NinjaTrader still has a log for — today's included — and correct the trade rows: each exit matched to the entry it closed, with that strategy's name, prices, times and P&amp;L">REBUILD</button>
     <div class="phero">
       <div class="k">Month net P&amp;L</div>
       <div class="v" id="pmNet">&mdash;</div>
     </div>
   </div>
+  <div class="card pnote hide" id="pmNote"></div>
   <div class="card pacct hide" id="pAccts"></div>
   <div class="card">
     <h2>Month statistics <span class="hint" id="pmHint"></span></h2>
@@ -20652,14 +21850,22 @@ function renderDayPanel(day,date){
   if(!tr.length){box.appendChild(el("div","empty",
     "no round-trips recorded — the day net came from balance changes"));return}
   const t=el("table"),th=el("thead"),hr=el("tr");
-  [["Time",""],["Account",""],["Symbol",""],["Side",""],["Qty","num"],
+  [["Entered",""],["Exited",""],["Account",""],["Symbol",""],["Side",""],["Qty","num"],
    ["Strategy",""],["Entry \u2192 Exit","num"],["Held","num"],["P&L","num"]]
     .forEach(([x,c])=>hr.appendChild(el("th",c,x)));
   th.appendChild(hr);t.appendChild(th);
   const tb=el("tbody");
   tr.forEach(x=>{
     const r=el("tr");
-    r.appendChild(td("dim",new Date(x.ts*1000).toLocaleTimeString()));
+    /* When it went in, then when it came out. A trade carried over
+       midnight (the session opens the evening before) says which day. */
+    const out=new Date(x.ts*1000),inn=x.opened_ts!=null&&!x.unseen?new Date(x.opened_ts*1000):null;
+    const ec=td("dim when",inn?(inn.toDateString()===out.toDateString()?"":
+      inn.toLocaleDateString(undefined,{month:"short",day:"numeric"})+" ")+inn.toLocaleTimeString():"—");
+    if(inn)ec.title="entered "+inn.toLocaleString();
+    r.appendChild(ec);
+    const xc=td("dim when",out.toLocaleTimeString());xc.title="exited "+out.toLocaleString();
+    r.appendChild(xc);
     r.appendChild(td(null,x.account));
     /* An `unseen` row is NinjaTrader's realized P&L for a fill no poll
        ever saw. The amount is real; the market, side and size are not
@@ -20671,7 +21877,7 @@ function renderDayPanel(day,date){
     const sc=td("dim",stratOf(x)||(x.unseen?"unobserved fill":"unattributed"));
     if(x.strategy&&x.role)sc.appendChild(el("span","tag rtag",roleOf(x)));
     /* A row cut from NinjaTrader's fills says what took it out. */
-    if(x.exit_kind&&x.exit_kind!=="manual")sc.appendChild(el("span","tag",x.exit_kind));
+    if(x.exit_kind&&x.exit_kind!=="manual")sc.appendChild(el("span","tag rtag",x.exit_kind));
     r.appendChild(sc);
     r.appendChild(td("num dim",x.entry!=null?fmt(x.entry)+(x.exit!=null?" \u2192 "+fmt(x.exit):""):"—"));
     r.appendChild(td("num dim",
@@ -20885,13 +22091,29 @@ $("tabPnl").onclick=()=>showView("pnl");
 $("pmPrev").onclick=()=>pnlNav(-1);
 $("pmNext").onclick=()=>pnlNav(1);
 $("pmToday").onclick=()=>pnlNav(0);
+/* One press covers everything NinjaTrader still has a log for, today's
+   session included — not just the month on screen. The answer stays on the
+   page (a 5 s toast is not long enough to read which days were left alone). */
+function rebuildNote(msg,ok){
+  const n=$("pmNote");clear(n);
+  if(!msg){n.classList.add("hide");return}
+  const body=el("div",null,"");
+  body.appendChild(el("b",null,ok?"Rebuild: ":"Rebuild did not run: "));
+  body.appendChild(document.createTextNode(msg));
+  n.appendChild(body);
+  const x=el("span","x","\u2715");x.title="dismiss";x.onclick=()=>rebuildNote("");
+  n.appendChild(x);n.classList.remove("hide")}
 $("pmRebuild").onclick=async()=>{
-  const m=P.month||localMonth();
-  const last=new Date(Number(m.slice(0,4)),Number(m.slice(5,7)),0).getDate();
-  if(!confirm("Rebuild every trade row of "+monthLabel(m)+" from NinjaTrader's log?\n\n"+
-    "Rows are re-cut from the fills NinjaTrader logged (exact prices, sizes and strategies) "+
-    "and reconciled to each day's recorded balance. The month file is backed up first."))return;
-  const j=await api("/api/pnl_rebuild",{from:m+"-01",to:m+"-"+String(last).padStart(2,"0")},"rebuild");
+  const span=(P.data||{}).rebuild_span;
+  const day=s=>new Date(s+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric"});
+  if(!confirm("Rebuild the trade log from NinjaTrader's own log?\n\n"+
+    (span?"Every session NinjaTrader still has a log for — "+day(span[0])+" to "+day(span[1])+
+      ", today's included — is read again. ":"")+
+    "Each exit is matched to the entry it closed, so every row carries that strategy's own "+
+    "entry, exit, times and P&L. Rows that already agree are left alone; a day the log does "+
+    "not fully cover is left as recorded. The month files are backed up first."))return;
+  const j=await api("/api/pnl_rebuild",{},"rebuild");
+  if(j&&j.message)rebuildNote(j.message,!!j.ok);
   if(j&&j.ok){P.data=null;invalidate("pnl");pnlLoad()}};
 addEventListener("resize",()=>{
   if(!$("viewPnl").classList.contains("hide")){invalidate("pnl");renderPnl()}});
@@ -21287,7 +22509,8 @@ async def main():
     roundrobin_accounts = sanitize_roundrobin(
         cfg.get("roundrobin_accounts", []), active_account, follower_accounts)
     atm_strategy = str(cfg.get("atm_strategy") or "NQ_Med").strip() or "NQ_Med"
-    follow_publisher_strategy = bool(cfg.get("follow_publisher_strategy", False))
+    # Unset means FOLLOW (the default since 1.0.6); an explicit choice stands.
+    follow_publisher_strategy = bool(cfg.get("follow_publisher_strategy", True))
     raw_aliases = cfg.get("atm_aliases")
     atm_aliases = ({str(k).strip(): str(v).strip() for k, v in raw_aliases.items()
                     if str(k).strip() and str(v).strip()}
@@ -21346,6 +22569,7 @@ async def main():
             asyncio.create_task(live_bridge_task()),
             asyncio.create_task(pnl_tracker_task()),
             asyncio.create_task(bracket_guard_task()),
+            asyncio.create_task(expiry_task()),
             asyncio.create_task(update_check_task()),
         ]
 
