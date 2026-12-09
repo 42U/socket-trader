@@ -66,6 +66,43 @@ account/position/price event. Example during an open NQ short:
 ]}
 ```
 
+## Feed watchdog
+
+NinjaTrader 8.1.9.1's Tradovate adapter can lose its market-data socket
+and not notice: a second websocket drop within seconds of an automatic
+reconnect (`Tradovate.Adapter.TriggerTradeReconnect` in the trace, and
+then nothing) leaves Control Center showing **Connected** while no price
+arrives. Charts stop, ATM stops and targets stop being managed against
+live prices, and orders fill at the frozen quote. Disconnecting and
+reconnecting by hand clears it.
+
+The AddOn watches for that and does the disconnect/reconnect itself:
+
+- **Canary.** It subscribes to the front quarterly NQ contract (rolled
+  eight days before expiry) on the connection your accounts trade
+  through. Once that contract has printed in the session, 60 s without a
+  price while the market is open and the connection reads Connected is a
+  stall.
+- **Trace.** It tails NinjaTrader's own trace file for the dead-channel
+  signature above, which catches the stall before the 60 s is up.
+- **Reconnect.** Either one triggers `Connection.Disconnect()` followed by
+  a connect with the same options, at most 3 times per stall (and 3 per
+  30 minutes from the trace check), then it stops and says so. Every step
+  is written to NinjaTrader's Log tab with a `SocketTraderBridge` prefix.
+
+Every snapshot line carries the verdict:
+
+```json
+"feed":{"state":"ok","ok":true,"canary":"NQ 12-26","age":0.4,"reconnects":0,"detail":""}
+```
+
+`state` is one of `ok`, `waiting` (market open, canary not seen yet),
+`closed`, `disconnected`, `reconnecting`, `stale`, `starting`, `unknown`.
+SocketTrader refuses signal-driven entries while it is `stale` or
+`reconnecting` (exits always go through; see `feed_gate` in the main
+README). An AddOn without the watchdog sends no `feed` key and gates
+nothing.
+
 ## Commands
 
 Socket Trader can also send one-line JSON commands over the same port
