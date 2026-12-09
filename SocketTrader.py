@@ -16113,6 +16113,7 @@ FILLS_OIF_BIND_S = 15.0        # the Entry for a file is submitted within this o
 # that filled just before it, the other way round. Kept so a bracket that
 # outlives its position can be named when it fires (see _fills_orphan_label).
 _fills_bracket_owner: "OrderedDict[tuple[str, str], str]" = OrderedDict()            # (account, bracket order id) -> strategy
+_fills_bracket_entry: "OrderedDict[tuple[str, str], str]" = OrderedDict()            # (account, bracket order id) -> its Entry's order id
 _fills_bracket_claims: "OrderedDict[tuple[str, str, str], str]" = OrderedDict()      # (account, entry order id, bracket name) -> bracket order id
 FILLS_BRACKET_BIND_S = 5.0     # an ATM's brackets are submitted within this of its Entry filling
 ORPHAN_BRACKET_LABEL = "orphan ATM bracket"   # a bracket nobody can name opened the position
@@ -16131,6 +16132,7 @@ class _FillsState:
             self.comm, self.seen, self.last_row = _fills_comm, _fills_seen_xids, _fills_last_row
             self.oif_pending, self.oid_label = _fills_oif_pending, _fills_oid_label
             self.bracket_owner, self.bracket_claims = _fills_bracket_owner, _fills_bracket_claims
+            self.bracket_entry = _fills_bracket_entry
             self.orders, self.meta, self.recent = _nt_orders, _pnl_open_meta, _pnl_recent
             self.sink: list | None = None          # rows go to the record
             self.accounts: set[str] | None = None  # target_accounts() decides
@@ -16139,6 +16141,7 @@ class _FillsState:
             self.seen, self.last_row = OrderedDict(), {}
             self.oif_pending, self.oid_label = {}, OrderedDict()
             self.bracket_owner, self.bracket_claims = OrderedDict(), OrderedDict()
+            self.bracket_entry = OrderedDict()
             self.orders, self.meta, self.recent = {}, {}, {}
             self.sink = []
             self.accounts = set()
@@ -16244,7 +16247,19 @@ def _fills_bind_bracket(account: str, oid: str, name: str, action: str, instr: s
     if best is not None:
         S.bracket_claims[(account, best[1], name)] = oid
         owner = (S.oid_label.get((account, best[1])) or ("", ""))[0]
+        # The lots that Entry opened carry their bracket's order ids from
+        # here on (and into open_lots.json, so a restart keeps them): when
+        # one of these orders fills, THOSE are the lots it closes.
+        S.bracket_entry[(account, oid)] = best[1]
+        for lot in S.lots.get((account, _alias_root(instr).upper())) or []:
+            if lot.get("oid") == best[1] and oid not in (lot.get("brackets") or ()):
+                lot.setdefault("brackets", []).append(oid)
+        if S.live:
+            global _fills_dirty
+            _fills_dirty = True
     S.bracket_owner[(account, oid)] = owner
+    while len(S.bracket_entry) > 1024:
+        S.bracket_entry.popitem(last=False)
     while len(S.bracket_owner) > 1024:
         S.bracket_owner.popitem(last=False)
     while len(S.bracket_claims) > 1024:
@@ -16357,8 +16372,9 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
                         state: "_FillsState | None" = None) -> list[dict]:
     """Apply one NinjaTrader fill to the lots of (account, root). A fill in
     the direction of what is held (or onto a flat root) opens lots; one
-    against it closes lots FIFO and cuts a trade row; more than is held
-    closes everything and opens the rest the other way (a reversal).
+    against it closes lots — a Stop/Target its own Entry's, anything else
+    oldest first — and cuts a trade row; more than is held closes
+    everything and opens the rest the other way (a reversal).
     Returns the rows cut (usually none or one)."""
     S = _fills_state(state)
     if qty <= 0 or not math.isfinite(price) or price <= 0:
@@ -16388,10 +16404,16 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
     remaining = abs(signed)
     direction = 1 if signed > 0 else -1
     if net and (net > 0) != (signed > 0):
-        # Closing against what is held, oldest lots first.
+        # Closing against what is held: first the lots this order was
+        # placed to close (an ATM Stop/Target closes its own Entry's),
+        # then whatever else is held, oldest first.
         pieces: list[dict] = []
-        while remaining and lots and (lots[0]["qty"] > 0) != (signed > 0):
-            lot = lots[0]
+        own = _fills_own_lots(account, oid, lots, S)
+        for lot in own + [l for l in lots if not any(l is o for o in own)]:
+            if not remaining:
+                break
+            if (lot["qty"] > 0) == (signed > 0):
+                continue
             held = abs(int(lot["qty"]))
             take = min(remaining, held)
             share_cost = float(lot.get("cost") or 0.0) * take / held
@@ -16399,7 +16421,7 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
                            "strategy": lot.get("strategy") or "", "role": lot.get("role") or "",
                            "cost": share_cost, "side": 1 if lot["qty"] > 0 else -1})
             if take == held:
-                lots.pop(0)
+                lots[:] = [l for l in lots if l is not lot]
             else:
                 lot["qty"] = (held - take) * (1 if lot["qty"] > 0 else -1)
                 lot["cost"] = float(lot.get("cost") or 0.0) - share_cost
@@ -16416,8 +16438,12 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
             label, role = _fills_label(account, root, direction, stamp, oid, lots, S)
             if not label:
                 label = _fills_orphan_label(account, root, oid, stamp, S)
-        lots.append({"qty": remaining * direction, "price": price, "ts": stamp,
-                     "strategy": label, "role": role, "cost": 0.0, "oid": oid})
+        lot = {"qty": remaining * direction, "price": price, "ts": stamp,
+               "strategy": label, "role": role, "cost": 0.0, "oid": oid}
+        mine = [b for (a, e, _n), b in S.bracket_claims.items() if a == account and e == oid] if oid else []
+        if mine:
+            lot["brackets"] = mine          # a later partial fill of an Entry whose bracket is already up
+        lots.append(lot)
         S.entries.setdefault(account, []).append((stamp, root, remaining))
         S.entries[account] = S.entries[account][-32:]
         meta = S.meta.setdefault(
@@ -16441,6 +16467,33 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
     if S.live:
         _fills_dirty = True
     return rows
+
+
+def _fills_own_lots(account: str, oid: str, lots: list[dict],
+                    state: "_FillsState | None" = None) -> list[dict]:
+    """The lots the order that just filled was placed to close.
+
+    Each ATM strategy manages its own position: its Stop1 and Target1 exit
+    the quantity ITS Entry opened, whatever else the account holds on that
+    contract. Lots used to be closed oldest-first regardless, so with two
+    strategies on at once every exit landed on the wrong one. Sim101,
+    2026-12-09: NQ-Spice short from 06:55 (stop 320 ticks away), then
+    NQ-QuickRev (88) and NQ-Sides (44) short at 07:18. NQ-Sides' trailed
+    stop took +48 ticks at 07:18:20 and was booked to NQ-Spice, the oldest
+    lot; NQ-Spice's stop-out at 07:37:52 was booked to the only lot left —
+    "NQ-Sides −357 ticks", on a strategy whose stop is 44 and had not been
+    hit. The account's dollars were right and every row was wrong.
+
+    A bracket is tied to its Entry when NinjaTrader first shows it
+    (_fills_bind_bracket), and the tie is written onto the lots. A fill by
+    any other order — a Close, a hand order, a bracket this app never saw
+    go up — has no lots of its own and closes oldest-first as before."""
+    if not oid:
+        return []
+    S = _fills_state(state)
+    entry = S.bracket_entry.get((account, oid))
+    return [l for l in lots
+            if oid in (l.get("brackets") or ()) or (entry and l.get("oid") == entry)]
 
 
 def _fills_avg(lots: list[dict]) -> float | None:
@@ -17482,7 +17535,8 @@ def _fills_load() -> int:
             key = (str(ent["account"]), str(ent["root"]).upper())
             lots = [{"qty": int(l["qty"]), "price": float(l["price"]), "ts": float(l["ts"]),
                      "strategy": str(l.get("strategy") or ""), "role": str(l.get("role") or ""),
-                     "cost": float(l.get("cost") or 0.0), "oid": str(l.get("oid") or "")}
+                     "cost": float(l.get("cost") or 0.0), "oid": str(l.get("oid") or ""),
+                     "brackets": [str(b) for b in (l.get("brackets") or []) if b]}
                     for l in ent["lots"] if int(l["qty"])]
         except (KeyError, TypeError, ValueError):
             continue
