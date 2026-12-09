@@ -7455,9 +7455,11 @@ class TestFillsEngine:
         one move. It used to be released after a tail pass or two and paid
         whole to the NQ row — the MNQ trade's −$24.65 booked on NQ
         (−$284.01 for a trade whose own fills made −$259.36). The NQ row
-        now keeps what its own prices give; the rest is recorded as what
-        it is, dollars no fill accounts for. It is still never parked on
-        the open MNQ lot or taught as that lot's commission rate."""
+        now keeps what its own prices give, to the cent. Nothing is
+        recorded for the rest while a late line could still explain it;
+        once the account is flat and quiet the settle-up records exactly
+        what no row accounts for, on a row of its own. It is still never
+        parked on the open MNQ lot or taught as that lot's rate."""
         self._two_open()
         late = lambda l: l.replace("11:00:03:", "11:00:20:")
         self.feed(late(self.TEST_STOP), late(self.TEST_X_OUT), late(self.TEST_FLAT))
@@ -7465,20 +7467,21 @@ class TestFillsEngine:
         flat = _plive(_prow("SimTEST", 91_715.34, [], realized=-284.66))
         self._obs(flat, xo + 0.6)
         assert st._fills_money["SimTEST"]                   # held for a row that never comes
-        self._obs(flat, xo + 4.0)                           # past FILLS_POOL_HOLD_S
-        (nq,) = self.rows("SimTEST")
-        assert nq["pnl"] == -259.36                         # its own fills — not the MNQ exit's dollars too
-        assert st._fills_comm[("SimTEST", "MNQ")] == 0.65   # the open lot's rate is not rewritten
         assert st._fills_lots[("SimTEST", "MNQ")][0]["cost"] == -0.65
-        for k in range(1, 8):
-            self._obs(flat, xo + 4.0 + 2 * k)               # the move waits out its window
+        for k in range(1, 4):
+            self._obs(flat, xo + 0.6 + 2 * k)               # past FILLS_POOL_HOLD_S: still put on nothing
+        (nq,) = self.rows("SimTEST")
+        assert nq["pnl"] == -259.36 and not nq.get("late")
+        assert st._fills_comm[("SimTEST", "MNQ")] == 0.65   # the open lot's rate is not rewritten
+        for k in range(4, 16):
+            self._obs(flat, xo + 0.6 + 2 * k)               # the window passes; flat and quiet: the settle-up
+        assert "SimTEST" not in st._fills_money
         rows = self.rows("SimTEST")
         nq = next(r for r in rows if r["symbol"] == "NQ")
         unseen = [r for r in rows if r.get("unseen")]
-        assert abs(nq["pnl"] - (-259.36)) <= 0.65           # within the MNQ lot's stranded commission
-        assert len(unseen) == 1 and unseen[0]["pnl"] == -24.65   # the MNQ stop-out, on a row of its own
-        assert round(sum(r["pnl"] for r in rows), 2) == -284.66  # and the day still adds up
-        assert "SimTEST" not in st._fills_money
+        assert nq["pnl"] == -259.36 and not nq.get("late")  # its own fills, to the cent
+        assert len(unseen) == 1 and unseen[0]["pnl"] == -25.30   # the MNQ stop-out and its entry fee
+        assert round(sum(r["pnl"] for r in rows), 2) == -284.66  # the day adds up
         assert st._fills_comm[("SimTEST", "MNQ")] == 0.65
 
     def test_a_loss_is_never_folded_into_an_open_position_as_a_fee(self):
@@ -7498,8 +7501,12 @@ class TestFillsEngine:
         # $40 over six open contracts reads as "under $10 a contract";
         # against MNQ's learned 65c it does not.
         assert lot["cost"] == 0.0 and st._fills_lots[("SimTEST", "NQ")][0]["cost"] == -2.18
-        (gap,) = [r for r in self.day()["trades"] if r.get("unseen")]
-        assert gap["pnl"] == -40.0 and gap["account"] == "SimTEST"
+        # Nor is it written as an "unseen fill" yet: with NinjaTrader's log
+        # in view its exit line may only be late, and the row that line
+        # cuts will carry these dollars itself. The settle-up records what
+        # is still unexplained once the account is flat (the test above).
+        assert self.day()["trades"] == [] and "SimTEST" not in st._fills_money
+        assert st._fills_comm[("SimTEST", "MNQ")] == 0.65 and st._fills_comm[("SimTEST", "NQ")] == 2.18
 
     def test_a_fee_arriving_after_its_window_is_parked_not_made_a_row(self):
         """SimWhop 2026-11-17, Sim101 2026-11-23: −$2.18 and −$2.40 of
@@ -14818,6 +14825,19 @@ class TestLeftoverBracketOpensAPosition:
         assert st._fills_lots[("Sim101", "NQ")][0]["strategy"] == "NQ-ChopFade"
 
 
+    def test_the_far_side_of_a_reversal_is_named_from_the_entrys_own_order_file(self):
+        """Nothing staged for the root at all (a restart between the write
+        and the fill): the Close that opens the new side still wears the
+        name on the REVERSEPOSITION file its Entry came from."""
+        rev = lambda l: l.replace("'PLACE;", "'REVERSEPOSITION;")
+        close_buys = lambda l: (l.replace("06:12:26", "06:10:01").replace("Action='Sell'", "Action='Buy'")
+                                 .replace("Market position=Short", "Market position=Long"))
+        self.feed(rev(self.OIF_CHOP), self.CHOP_ENTRY_SUB, self.CHOP_ENTRY)
+        st._pnl_open_meta.clear()
+        self.feed(close_buys(self.GUARD_CLOSE), close_buys(self.GUARD_CLOSE_X))
+        assert st._fills_lots[("Sim101", "NQ")][0]["strategy"] == "NQ-ChopFade"
+
+
 class TestOppositeEntryNeverNetsAStandingPosition:
     """The cause of the leftover bracket: an entry the other way on the same
     account and contract must reset the market (close-or-reverse, which
@@ -14847,7 +14867,13 @@ class TestOppositeEntryNeverNetsAStandingPosition:
         assert p["reset_first"] is True and p["deferred"] is True
         assert "bridge book" in p["note"]
 
-    def test_ninjatraders_own_position_line_is_evidence_enough(self, monkeypatch):
+    @pytest.fixture
+    def ati_answering(self, monkeypatch):
+        """No bridge, but NinjaTrader's ATI is returning complete dumps."""
+        monkeypatch.setattr(st, "_snap_latest_ok", {"ok": True, "ts": time.time(), "req_ts": time.time(),
+                                                    "accounts": {}, "positions": []})
+
+    def test_ninjatraders_own_position_line_is_evidence_enough(self, monkeypatch, ati_answering):
         """No bridge at all: the log tail saw the short open."""
         monkeypatch.setattr(st, "_nt_tail_seen", time.time())
         st._nt_positions[("Sim101", "NQ")] = (-1, time.time(), "NQ DEC26")
@@ -14855,15 +14881,37 @@ class TestOppositeEntryNeverNetsAStandingPosition:
         p = self.plan()
         assert p["reset_first"] is True and "NinjaTrader's log" in p["note"]
 
-    def test_the_fills_engines_open_lot_is_evidence_enough(self, monkeypatch):
+    def test_the_fills_engines_open_lot_is_evidence_enough(self, monkeypatch, ati_answering):
         monkeypatch.setattr(st, "_nt_tail_seen", time.time())
         st._fills_lots[("Sim101", "NQ")] = [{"qty": -1, "price": 26622.5, "ts": time.time(), "strategy": "NQ-MSSComp",
                                              "role": "", "cost": 0.0, "oid": "x"}]
         assert self.plan()["reset_first"] is True
 
-    def test_an_entry_still_in_flight_is_evidence_enough(self):
+    def test_an_entry_still_in_flight_is_evidence_enough(self, ati_answering):
         st._note_inflight_open("Sim101", "NQ 12-26", "SELL", 1)
         assert self.plan()["reset_first"] is True
+
+    def test_with_nothing_to_prove_a_reset_the_entry_goes_out_as_sent(self, monkeypatch, caplog):
+        """Bridge off and the ATI socket not answering: a reset would close
+        the position, wait out its budget for proof that cannot come, and
+        drop the entry. Found by running the app against a simulated
+        NinjaTrader with no ATI: CLOSESTRATEGY went out, the entry never
+        did. With no way to prove flat the entry is written as it always
+        was."""
+        monkeypatch.setattr(st, "_nt_tail_seen", time.time())
+        monkeypatch.setattr(st, "_snap_latest_ok", None)
+        st._nt_positions[("Sim101", "NQ")] = (-1, time.time(), "NQ DEC26")
+        with caplog.at_level(logging.WARNING):
+            p = self.plan()
+        assert p["reset_first"] is False and p["deferred"] is False and p["command"] == "PLACE"
+        assert "RESET NOT PLANNED" in caplog.text and "cannot be read" in p["note"]
+
+    def test_a_dump_that_stopped_arriving_proves_nothing(self, monkeypatch):
+        monkeypatch.setattr(st, "_nt_tail_seen", time.time())
+        old = time.time() - st.RESET_PROOF_FRESH_S - 1
+        monkeypatch.setattr(st, "_snap_latest_ok", {"ok": True, "ts": old, "req_ts": old, "accounts": {}, "positions": []})
+        st._nt_positions[("Sim101", "NQ")] = (-1, time.time(), "NQ DEC26")
+        assert self.plan()["reset_first"] is False
 
     def test_same_direction_is_left_alone(self, live_book):
         st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", -1)]))
@@ -15105,7 +15153,43 @@ class TestDollarsStayWithTheirOwnTrade:
         assert round(sum(r["pnl"] for r in self.rows()), 2) == real == round(cash - 20_000.0, 2)
         assert "Sim101" not in st._fills_money and not st._fills_wait.get("Sim101")
 
-    def test_a_move_that_fits_only_some_of_the_rows_pays_only_those(self):
+    @pytest.mark.parametrize("lag", [1.0, 3.0, 5.0])
+    def test_a_log_running_seconds_behind_the_snapshot_costs_no_row_its_dollars(self, lag):
+        """The same burst with the 4-lot close's lines reaching the log
+        `lag` seconds after its dollars reached the snapshot: every row
+        still reads what its own fills made, and nothing is written as an
+        unseen fill. (Past FILLS_BOOK_GRACE_S the lots are re-seeded from
+        the snapshot, as they always were: that is a line treated as
+        missed, a different path with its own tests.)"""
+        self._open_book()
+        T = self.T0
+        self.fill("ES DEC26", 7217.75, 1, "Short", "es-stop", T)
+        self.fill("NQ DEC26", 26413.0, 1, "Long", "nq-target-1", T + 1.0)
+        self.fill("NQ DEC26", 26413.0, 1, "Long", "nq-target-2", T + 1.1)
+        three = round((-4037.50 - 2.18) + (7760.0 - 2.18) + (7855.0 - 2.18), 2)
+        one_more, rest = round(7880.0 - 2.18, 2), round(3 * (7875.0 - 2.18), 2)
+        cash, real = round(self.cash + three + one_more, 2), round(self.real + three + one_more, 2)
+        left = [_ppos("NQ 12-26", -3, 26805.75)]
+        t = T + 1.5
+        while t < T + 1.5 + lag:                                 # the snapshot is ahead of the log all this while
+            self.obs(cash, left, real, t)
+            t += 2.0
+        self.fill("NQ DEC26", 26411.75, 1, "Long", "nq-close", T + 1.5 + lag)
+        self.fill("NQ DEC26", 26412.0, 3, "Long", "nq-close", T + 1.6 + lag)
+        cash, real = round(cash + rest, 2), round(real + rest, 2)
+        for k in range(60):                                      # ... and on past every window and the settle-up
+            self.obs(cash, [], real, T + 2.0 + lag + 2 * k)
+        rows = self.rows()
+        assert [(r["symbol"], r["qty"], r["pnl"]) for r in rows] == [
+            ("ES", 1, -4041.86), ("NQ", 1, 7755.64), ("NQ", 1, 7850.64), ("NQ", 4, 31487.56)]
+        assert not any(r.get("unseen") or r.get("late") for r in rows)
+        assert round(sum(r["pnl"] for r in rows), 2) == real
+
+    def test_a_move_that_is_not_the_waiting_rows_money_is_paid_to_none_of_them(self):
+        """Two closes read, the dollars of only one in the snapshot yet:
+        neither row is paid a move that is not theirs. Both keep what their
+        own fills made, and when the rest arrives the two moves together
+        are exactly the two rows."""
         self._open_book()
         T = self.T0
         self.fill("ES DEC26", 7217.75, 1, "Short", "es-stop", T)
@@ -15113,12 +15197,13 @@ class TestDollarsStayWithTheirOwnTrade:
         left = [_ppos("NQ 12-26", -5, 26805.75)]
         cash, real = round(self.cash - 4039.68, 2), round(self.real - 4039.68, 2)   # the ES exit alone, so far
         self.obs(cash, left, real, T + 0.5)
+        self.obs(cash, left, real, T + 4.0)                      # past every hold
         es, nq = self.rows()
-        assert es["pnl"] == -4041.86 and es["approx"] is False   # paid, exactly
-        assert nq["pnl"] == 7755.64                              # its own fills' estimate, still waiting
-        assert [r for _, r in st._fills_wait["Sim101"]] == [nq]
-        self.obs(round(cash + 7757.82, 2), left, round(real + 7757.82, 2), T + 2.5)
-        assert nq["pnl"] == 7755.64 and not st._fills_wait["Sim101"]
+        assert (es["pnl"], nq["pnl"]) == (-4041.86, 7755.64)     # a loser and a winner, each its own
+        assert st._fills_money["Sim101"] and len(st._fills_wait["Sim101"]) == 2
+        self.obs(round(cash + 7757.82, 2), left, round(real + 7757.82, 2), T + 4.5)
+        assert (es["pnl"], nq["pnl"]) == (-4041.86, 7755.64)
+        assert "Sim101" not in st._fills_money and not st._fills_wait["Sim101"]   # paid, both, exactly
 
     def test_two_entries_half_a_second_apart_each_pay_their_own_commission(self):
         """Sim101 2026-12-03: NQ-QuickRev filled 05:05:00.696 and NQ-Sides
@@ -15172,3 +15257,53 @@ class TestDollarsStayWithTheirOwnTrade:
         priced = {"pnl": -4041.86, "qty": 1, "fills": True, "gross": -4037.5}
         assert st._fills_row_can_take(priced, -4041.86) and st._fills_row_can_take(priced, -4057.5)
         assert not st._fills_row_can_take(priced, 2391.13)                       # what it was booked at
+
+
+class TestWatchClosedDoesNotSpin:
+    """Found by running the app end to end against a NinjaTrader whose ATI
+    socket refused connections: every dump failed at once, the stream was
+    nudged again at once, and the reset's proof watch wrote ~6,000
+    "incomplete dump — cannot confirm" lines a second for its whole 60 s
+    budget — three rotated log files, the session's history gone."""
+
+    def _watch(self, monkeypatch, snap_of, max_s=1.6):
+        reads = []
+        monkeypatch.setattr(st, "snapshot_poller_running", lambda: True)
+
+        def snapshot_after(after, timeout):
+            reads.append(time.time())
+            snap = snap_of()
+            if snap is None:
+                time.sleep(timeout)      # the real one waits its timeout out before giving up
+            return snap
+        monkeypatch.setattr(st, "snapshot_after", snapshot_after)
+        monkeypatch.setattr(st, "FLATTEN_VERIFY_MAX_S", max_s)
+        out = asyncio.run(st._watch_closed(lambda positions: positions, lambda since: False,
+                                           3, 1.5, "RESET VERIFY"))
+        return out, reads
+
+    def test_dumps_that_fail_at_once_are_retried_at_a_walk(self, monkeypatch, caplog):
+        def incomplete():
+            now = time.time()
+            return {"ok": False, "ts": now, "req_ts": now, "positions": [], "accounts": {}}
+        with caplog.at_level(logging.WARNING):
+            (gone, _remaining, confirmed), reads = self._watch(monkeypatch, incomplete)
+        assert (gone, confirmed) == (False, False)          # an unverifiable state is still NOT flat
+        assert 3 <= len(reads) <= 5                         # ~6,000 a second before
+        assert caplog.text.count("incomplete dump") == 1    # said once, not once per read
+
+    def test_no_dump_at_all_is_retried_at_a_walk_too(self, monkeypatch, caplog):
+        monkeypatch.setattr(st, "VERIFY_SNAPSHOT_WAIT", 0.05)
+        with caplog.at_level(logging.WARNING):
+            (gone, _remaining, confirmed), reads = self._watch(monkeypatch, lambda: None)
+        assert (gone, confirmed) == (False, False)
+        assert len(reads) <= 6 and caplog.text.count("no state dump arrived") == 1
+
+    def test_a_complete_dump_still_confirms_on_the_first_read(self, monkeypatch):
+        def flat():
+            now = time.time()
+            return {"ok": True, "ts": now, "req_ts": now, "positions": [], "accounts": {}}
+        t0 = time.time()
+        (gone, remaining, confirmed), reads = self._watch(monkeypatch, flat)
+        assert (gone, remaining, confirmed) == (True, [], True)
+        assert len(reads) == 1 and time.time() - t0 < 0.4   # proof is not slowed down

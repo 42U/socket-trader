@@ -16,7 +16,11 @@ from that install's own NinjaTrader log lines.
   (reverse, or close / prove flat / enter), on evidence from the bridge
   book, NinjaTrader's position lines, the fills engine's open lots or an
   entry in flight. Hand-fired orders, close-before-open accounts and a
-  publisher's own close-then-place are untouched.
+  publisher's own close-then-place are untouched. So is an install where
+  nothing could prove the reset's close — bridge off or stale and no
+  complete ATI dump arriving: there the entry is written as sent, as
+  before, rather than closing the position and then withholding the
+  entry for want of proof.
 - **Naming.** Every Stop/Target is bound to the Entry it protects when
   NinjaTrader first shows it. A position opened by a bracket fill is
   named `<strategy> (leftover stop|target)` — at the execution line,
@@ -34,13 +38,29 @@ from that install's own NinjaTrader log lines.
   keep what their fills made and the move waits for the row it belongs
   to. Day totals were, and stay, NinjaTrader's.
 - Late money is added to a row only if the row's prices can explain the
-  result; otherwise it is recorded as an unseen fill rather than on the
-  nearest trade. A move covering a close whose line was never read is
-  netted against the rows it does cover, so only the remainder is
-  recorded unseen.
+  result. Money that fits no row is no longer written as an "unseen
+  fill" from the money path while NinjaTrader's log is being read; what
+  is still unaccounted for is recorded by the settle-up, once, when the
+  account is flat and quiet.
 - Two entries filling within half a second each keep their own entry
   commission (both used to be parked on the first lot, putting the two
   trades $2.18 out in opposite directions).
+
+### Found by running the app end to end
+- The proof-of-flat watch retried at once when a state dump failed at
+  once (ATI socket refusing connections): about 6,000 "cannot confirm"
+  lines a second for the whole budget, which rotated the session's log
+  away. Failed reads are now retried every half second and reported
+  once per five.
+
+### Known limits (not changed here)
+- A commission can still land on the neighbouring trade when an exit and
+  a new entry reach the snapshot before the entry's line is read (a
+  close-then-enter reset, or strategies entering a second or two apart):
+  the two trades are out by the fee in opposite directions and the day
+  total is right.
+- A fill whose log line arrives more than `FILLS_BOOK_GRACE_S` (6 s)
+  after the snapshot shows it is treated as missed, as before.
 
 ### Entries into a dead data feed
 - The bridge AddOn gains a feed watchdog: a front-month canary

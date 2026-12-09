@@ -3471,14 +3471,21 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
         # evidence of the standing position: the bridge book, NinjaTrader's
         # own position lines, the fills engine's lots, or an opening write
         # still in flight. A close already in flight on the root (the
-        # publisher's own close-then-place pair) is left to do its work.
+        # publisher's own close-then-place pair) is left to do its work,
+        # and so is an install where nothing could prove the reset's close
+        # (_reset_provable): there the entry goes out as it always did.
         if (final_cmd == "PLACE" and not manual and not cbo and not reset_first):
             inst = meta["instrument"] or (final_parts[2] if len(final_parts) >= 3 else "")
             act = (meta["action"] or "").strip().upper()
             side = 1 if act == "BUY" else -1 if act == "SELL" else 0
             if inst and side and not _close_pending(account, inst):
                 held, seen_by = _opposite_position_held(account, inst, side)
-                if held:
+                if held and not _reset_provable(account, inst):
+                    note = (f"opposite entry over {held:+d} held ({seen_by}) — NinjaTrader's book "
+                            "cannot be read to prove a reset, placed as sent")
+                    logger.warning(f"RESET NOT PLANNED  account={account}  {inst}  {note}")
+                    meta["note"] = f"{meta['note']}; {note}" if meta["note"] else note
+                elif held:
                     reset_first = True
                     deferred = True
                     note = f"opposite entry over {held:+d} held ({seen_by}) — reset first"
@@ -4466,6 +4473,26 @@ def _account_root_exposure(account: str, instrument: str) -> dict | None:
         if acct == account and _alias_root(inst).upper() == root:
             inflight += qty
     return {"shown": shown, "inflight": inflight, "twin": twin}
+
+
+RESET_PROOF_FRESH_S = 30.0    # a complete ATI dump this recent says NinjaTrader is answering
+
+
+def _reset_provable(account: str, instrument: str) -> bool:
+    """Can a reset of (account, root) be PROVEN flat afterwards?
+
+    The reset closes the standing position and places the entry only once
+    NinjaTrader shows the market flat; with no proof inside its budget the
+    entry is withheld. Proof is the live bridge book or a complete ATI
+    state dump. An install with neither in view right now — bridge off or
+    stale and the ATI socket not answering — would have its position
+    closed and its entry dropped every time, so there the opposite entry
+    is written as it always was (and the leftover bracket, if one fires,
+    is at least named for what it is)."""
+    if _account_root_exposure(account, instrument) is not None:
+        return True
+    snap = _snap_latest_ok
+    return bool(snap) and time.time() - float(snap.get("ts") or 0.0) <= RESET_PROOF_FRESH_S
 
 
 def _opposite_position_held(account: str, instrument: str, side: int) -> tuple[int, str]:
@@ -13829,6 +13856,8 @@ async def _web_toggle_pause(pause: bool) -> tuple[bool, str]:
 FLATTEN_VERIFY_DELAY = 1.5
 FLATTEN_VERIFY_TRIES = 3
 FLATTEN_VERIFY_MAX_S = 30.0     # cap on watching when NinjaTrader is slow or silent
+WATCH_RETRY_S = 0.5             # after a failed or incomplete read on the stream: the soonest the next
+WATCH_WARN_S = 5.0              # one "cannot confirm" line per this long, not one per read
 BRIDGE_VERIFY_MARGIN_S = 0.25   # a book line is post-close only if RECEIVED this long after the closes
 # How long one wait for a stream dump may take: the dump in flight when
 # the wait begins (up to one cap) plus the qualifying one after it, so a
@@ -13914,6 +13943,14 @@ async def _watch_closed(open_in, book_flat, tries: int, min_s: float,
     # Without the stream every read is a direct dump, so they are spaced
     # FLATTEN_VERIFY_DELAY apart as before; the stream paces itself.
     spacing = 0.0 if snapshot_poller_running() else FLATTEN_VERIFY_DELAY
+    # After a read that FAILED the next one waits this long even on the
+    # stream. "The stream paces itself" holds only while NinjaTrader takes
+    # time to answer: a refused connection fails at once, the stream is
+    # nudged again at once, and this loop then ran ~6,000 times a second —
+    # each pass a warning line — until the budget ran out, which rotated
+    # every log file of the session away (end-to-end run, 2026-12-08).
+    retry_after = spacing or WATCH_RETRY_S
+    warned = 0.0                   # the last "cannot confirm" line: one per WATCH_WARN_S
     mark = since + spacing         # the next dump must have been requested after this
     while True:
         elapsed = time.time() - since
@@ -13944,15 +13981,19 @@ async def _watch_closed(open_in, book_flat, tries: int, min_s: float,
                 break
         attempts += 1
         if snap is None:
-            if not failed:
+            if not failed and time.time() - warned >= WATCH_WARN_S:
+                warned = time.time()
                 logger.warning(f"{label}  no state dump arrived — cannot confirm")
-            mark = time.time() + spacing
+            mark = time.time() + retry_after
             continue
         mark = (snap.get("ts") or time.time()) + spacing
         if not snap.get("ok"):
             # A truncated dump parses cleanly and simply comes back short,
             # so "positions vanished" is indistinguishable from "flat".
-            logger.warning(f"{label}  incomplete dump — cannot confirm")
+            if time.time() - warned >= WATCH_WARN_S:
+                warned = time.time()
+                logger.warning(f"{label}  incomplete dump — cannot confirm")
+            mark = time.time() + retry_after
             continue
         confirmed = True
         remaining = open_in(snap["positions"])
@@ -15560,7 +15601,7 @@ def _pnl_warn_unclassified(date: str, name: str, dcash: float):
 
 def _pnl_settle_late(account: str, amount: float, date: str,
                      trades: list, ts: float,
-                     shape: dict[str, int]) -> bool:
+                     shape: dict[str, int], defer: bool = False) -> bool:
     """Give trading cash that arrived after its close to the trade it made.
 
     NinjaTrader can drop a position from the snapshot a poll before the
@@ -15578,7 +15619,12 @@ def _pnl_settle_late(account: str, amount: float, date: str,
     a row is minted for it instead, so the day's trades never stop adding
     up to the day's balance. That row is marked `unseen` and carries only
     what the dispatch path had already staged, so it can never be read as
-    an observed fill."""
+    an observed fill.
+
+    `defer` (the fills engine's money path): where this would mint that
+    row, do nothing instead and leave the amount to the settle-up — see
+    the call in _fills_assign_money."""
+    defer = defer and _fills_active(ts)
     have = _pnl_recent.get(account)
     rows = have[1] if have and have[0] == date else None
     if rows:
@@ -15600,7 +15646,7 @@ def _pnl_settle_late(account: str, amount: float, date: str,
         if rows and ts - float(rows[0].get("ts") or 0) > PNL_LATE_FALLBACK_S:
             rows = None
     if not rows:
-        return _pnl_unseen_row(account, amount, date, trades, ts, shape)
+        return False if defer else _pnl_unseen_row(account, amount, date, trades, ts, shape)
     total = sum(abs(r.get("qty") or 0) for r in rows)
     shares = [(amount if len(rows) == 1 else
                amount * (abs(r.get("qty") or 0)) / total if total else
@@ -15609,11 +15655,11 @@ def _pnl_settle_late(account: str, amount: float, date: str,
     # commission could be. Money its prices cannot explain is not that
     # trade's, however recently it closed: giving it to the last row is
     # how a trade came to read thousands away from its own entry and exit
-    # (the same reason _fills_rows_for_pool refuses a move that does not
+    # (the same reason _fills_assign_money refuses a move that does not
     # fit). It is recorded as what it is — dollars no fill accounts for.
     if any(not _fills_row_can_take(r, float(r.get("pnl") or 0.0) + share)
            for r, share in zip(rows, shares)):
-        return _pnl_unseen_row(account, amount, date, trades, ts, shape)
+        return False if defer else _pnl_unseen_row(account, amount, date, trades, ts, shape)
     for r, share in zip(rows, shares):
         r["pnl"] = round(r["pnl"] + share, 2)
         r["late"] = True
@@ -16226,8 +16272,8 @@ def _fills_orphan_label(account: str, root: str, oid: str, stamp: float,
 
     A Close that over-covers is the same shape — unless it is the far side
     of a REVERSEPOSITION (an Entry filled on the root moments before),
-    which is a real entry; the caller asks about a Close only when no
-    label was staged for the position that follows."""
+    which is that entry's trade and takes its name; the caller asks about
+    a Close only when no label was staged for the position that follows."""
     S = _fills_state(state)
     book = S.orders.get((account, root)) or {}
     rec = book.get(oid) if oid else None
@@ -16237,10 +16283,15 @@ def _fills_orphan_label(account: str, root: str, oid: str, stamp: float,
         owner = S.bracket_owner.get((account, oid)) or ""
         return f"{owner} (leftover {kind})" if owner else ORPHAN_BRACKET_LABEL
     if name.lower().startswith("close"):
-        reversal = any(r[0].startswith("Entry") and r[1] in ("Filled", "Partially filled")
-                       and 0 <= stamp - r[2] <= 5.0 for r in list(book.values()))
-        if not reversal:
+        entries = sorted((r[2], eoid) for eoid, r in list(book.items())
+                         if r[0].startswith("Entry") and r[1] in ("Filled", "Partially filled")
+                         and 0 <= stamp - r[2] <= 5.0)
+        if not entries:
             return ORPHAN_CLOSE_LABEL
+        # The far side of a REVERSEPOSITION: the trade of the Entry that
+        # went in with this Close. Named from that order's own file, so
+        # it does not depend on what was staged for the root.
+        return (S.oid_label.get((account, entries[-1][1])) or ("", ""))[0]
     return ""
 
 
@@ -16513,7 +16564,6 @@ FILLS_MAX_COMM_PER_SIDE = 10.0   # $/contract/side: a realized dip above this is
 FILLS_PARK_HOLD_S = 2.5          # a commission-sized dip waits this long for an exit row before it is parked
 FILLS_POOL_HOLD_S = 3.0          # realized covering more than the rows waiting waits this long for the rest
 FILLS_LATE_COST_AGE_S = 120.0    # a lot entered longer ago than this is not what a stray fee paid for
-FILLS_ROW_WAIT_S = 60.0          # a row priced from its fills waits this long for NinjaTrader's dollars
 _fills_money: dict[str, list[tuple[float, float]]] = {}   # account -> (ts, $) realized moves with nothing to take them yet
 
 
@@ -16522,8 +16572,7 @@ def _fills_in_flight(account: str, ts: float) -> bool:
     settle-up must not read the gap between them as P&L nobody saw."""
     if any(ts - t <= FILLS_MONEY_WINDOW_S for t, _ in _fills_money.get(account) or []):
         return True
-    if any(ts - t <= (FILLS_ROW_WAIT_S if r.get("gross") is not None else FILLS_MONEY_WINDOW_S)
-           for t, r in _fills_wait.get(account) or []):
+    if any(ts - t <= FILLS_MONEY_WINDOW_S for t, _ in _fills_wait.get(account) or []):
         return True
     return any(ts - t <= FILLS_ENTRY_COMM_WINDOW_S
                for t, _, _ in _fills_entries.get(account) or [])
@@ -16618,100 +16667,17 @@ def _fills_lot_for_entry(account: str, root: str, t: float, used: set[int]) -> d
     return best[1]
 
 
-def _fills_fit(account: str, rows: list[dict], pool: float) -> float | None:
+def _fills_rows_fit(account: str, rows: list[dict], pool: float) -> bool:
     """Can `pool` — a move in NinjaTrader's realized — be what THESE rows'
     exits made? Their fills say exactly what they grossed; realized is
-    that less the exit commissions. So the pool fits when it sits below
-    the rows' gross by no more than a commission could be. Returns how far
-    the implied commission is from the learned rate (smaller is a better
-    match), or None when the pool is not these rows' money."""
-    gross, qty, expect = 0.0, 0, 0.0
-    for r in rows:
-        g = r.get("gross")
-        if g is None:
-            return None
-        q = abs(int(r.get("qty") or 0)) or 1
-        gross += float(g)
-        qty += q
-        expect += (_fills_comm.get((account, r.get("symbol"))) or 0.0) * q
-    comm = round(gross - pool, 2)
-    if not -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * qty:
-        return None
-    return abs(comm - expect)
-
-
-def _fills_rows_for_pool(account: str, waiting: list[tuple[float, dict]],
-                         pool: float, ts: float) -> list[dict] | None:
-    """Which of the rows still waiting for their dollars this realized
-    move pays — or None when it pays none of them.
-
-    A row's dollars are its own fills' dollars. The move is offered to the
-    rows only as a whole and only where it FITS them (_fills_fit): to
-    every row cut inside the money window first (the ordinary case: one
-    close, one move), then to every row waiting, then to whichever subset
-    it matches best. What fits nothing is not shared out — the rows keep
-    the P&L their own prices give, and the money waits for the row it
-    belongs to.
-
-    This replaces splitting a move that did not match by each row's
-    absolute estimate, which gave a loser a winner's dollars whenever the
-    snapshot and the log were out of step: Sim101 2026-12-07 12:42, an ES
-    long that lost $4,041.86 was booked at +$2,391.13 and two NQ shorts
-    that made $7,850.64 and $7,755.64 at $4,646.43 and $4,590.18, because
-    the move covered a fourth close whose row had not been cut yet."""
-    rows = [r for _, r in waiting]
-    if not rows or any(r.get("gross") is None for r in rows):
-        return None
-    young = [r for t, r in waiting if ts - t <= FILLS_MONEY_WINDOW_S]
-    for group in (young, rows):
-        if group and _fills_fit(account, group, pool) is not None:
-            return group
-    best: tuple[float, int, list[dict]] | None = None
-    recent = rows[-12:]                      # 4,095 subsets at most
-    for mask in range(1, 1 << len(recent)):
-        group = [r for i, r in enumerate(recent) if mask >> i & 1]
-        off = _fills_fit(account, group, pool)
-        if off is None:
-            continue
-        rank = (round(off, 2), -len(group))
-        if best is None or rank < (best[0], best[1]):
-            best = (rank[0], rank[1], group)
-    return best[2] if best else None
-
-
-def _fills_net_stale(account: str, stale: float) -> float:
-    """Money that waited out its window without fitting the rows waiting:
-    take out of it what those rows' own fills say they were paid, and
-    return the rest.
-
-    A move that is a waiting row's dollars PLUS another close's — one
-    whose exit line the tail never read — fits nothing, so nothing took
-    it. The row has kept the P&L its own prices give, which is right, and
-    that much of the move is accounted for; only the remainder is money
-    with no fill behind it, and only the remainder goes on to be recorded
-    as such. Without this the whole move was recorded unseen and the
-    settle-up then booked the row's own dollars against it a second time.
-
-    Taken out only where it EXPLAINS the move (the remainder is smaller
-    than the move): an entry's late commission is not netted against a
-    winner still waiting for its dollars. The rows it is taken from stop
-    waiting — their dollars have arrived, inside this move."""
-    unpaid = [r for _, r in _fills_wait.get(account) or [] if r.get("gross") is not None][-12:]
-    best: tuple[float, list[dict]] | None = None
-    for mask in range(1, 1 << len(unpaid)):
-        group = [r for i, r in enumerate(unpaid) if mask >> i & 1]
-        owed = sum(float(r.get("pnl") or 0.0) - float(r.get("cost") or 0.0) for r in group)
-        rest = round(stale - owed, 2)
-        if abs(rest) < abs(stale) and (best is None or abs(rest) < abs(best[0])):
-            best = (rest, group)
-    if best is None:
-        return stale
-    _fills_wait[account] = [(t, r) for t, r in _fills_wait.get(account) or []
-                            if not any(r is g for g in best[1])]
-    for key, (_, r0) in list(_fills_last_row.items()):
-        if any(r0 is g for g in best[1]):
-            _fills_last_row.pop(key, None)
-    return best[0]
+    that less commission. Rows with no price-based gross (a position
+    adopted at a restart) have nothing to be held to and take what comes,
+    as they always did."""
+    if any(r.get("gross") is None for r in rows):
+        return True
+    qty = sum(abs(int(r.get("qty") or 0)) or 1 for r in rows)
+    comm = round(sum(float(r["gross"]) for r in rows) - pool, 2)
+    return -1.0 <= comm <= FILLS_MAX_COMM_PER_SIDE * 2 * qty
 
 
 def _fills_row_can_take(row: dict, pnl: float) -> bool:
@@ -16821,12 +16787,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
     if not pend:
         _fills_money.pop(account, None)
         return False
-    # A row priced from its fills waits FILLS_ROW_WAIT_S for its dollars;
-    # one with nothing to compare against (no gross) only the money window.
-    held = [(t, r) for t, r in _fills_wait.get(account) or []
-            if ts - t <= (FILLS_ROW_WAIT_S if r.get("gross") is not None else FILLS_MONEY_WINDOW_S)]
-    _fills_wait[account] = held
-    waiting = [(t, r) for t, r in held if ts - t <= FILLS_MONEY_WINDOW_S]
+    waiting = [(t, r) for t, r in _fills_wait.get(account) or [] if ts - t <= FILLS_MONEY_WINDOW_S]
+    _fills_wait[account] = waiting
     opened = [(t, root, q) for t, root, q in _fills_entries.get(account) or []
               if ts - t <= FILLS_ENTRY_COMM_WINDOW_S]
     dreal = round(sum(d for _, d in pend), 2)
@@ -16841,63 +16803,7 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # row. Hold the money a poll so the rest of the order joins first.
         _fills_money[account] = pend[-16:]
         return False
-    priced = bool(held) and all(r.get("gross") is not None for _, r in held)
-    if priced:
-        # Every row waiting was cut from its own fills, so its dollars are
-        # known to within a commission: the move is matched to the rows it
-        # FITS and to no others (_fills_rows_for_pool).
-        pool = dreal
-        park: list[tuple[dict, float]] = []
-        used: set[int] = set()
-        for t, root, q in opened:
-            rate = _fills_comm.get((account, root))
-            lot = _fills_lot_for_entry(account, root, t, used)
-            if lot is not None and rate:
-                pool += rate * q
-                park.append((lot, rate * q))
-        if (age < FILLS_POOL_HOLD_S and any(k[0] == account for k in _fills_mismatch)):
-            # The lots still hold a position the snapshot has let go: an
-            # exit the tail has not read yet. Its row is a pass away.
-            _fills_money[account] = pend[-16:]
-            return False
-        if park and abs(pool) < 0.01:
-            # The whole move is what the entries in this window cost, at
-            # the rate already learned: nothing in it for a row. (A scratch
-            # trade still waiting would "fit" a zero pool — and be paid
-            # nothing.) Left to the commission path below.
-            chosen = None
-        else:
-            chosen = _fills_rows_for_pool(account, held, pool, ts)
-            if chosen is None and park:
-                # Not with the entries' commissions taken out — as it stands?
-                chosen = _fills_rows_for_pool(account, held, dreal, ts)
-                if chosen is not None:
-                    pool, park = dreal, []
-        if chosen is not None:
-            _fills_money.pop(account, None)
-            for lot, amount in park:
-                lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
-            if len(chosen) == 1:
-                r = chosen[0]
-                r["pnl"] = round(pool + float(r.get("cost") or 0.0), 2)
-                r["approx"] = False
-            else:
-                _fills_split_by_fills(account, chosen, pool)
-            # A row holding NinjaTrader's dollars is closed to later
-            # partials of its order (see the same step below).
-            for key, (_, r0) in list(_fills_last_row.items()):
-                if any(r0 is r for r in chosen):
-                    _fills_last_row.pop(key, None)
-            _fills_wait[account] = [(t, r) for t, r in held if not any(r is c for c in chosen)]
-            if park:
-                _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in opened]
-            _pnl_dirty = True
-            _fills_dirty = True
-            return True
-        # The move pays none of the rows waiting. They keep what their own
-        # fills made; the money is an entry's commission, or belongs to a
-        # row not cut yet, and takes the paths below.
-    elif waiting:
+    if waiting:
         # An entry in the same window whose lots are STILL open paid its
         # commission out of this delta too: take the known rate back out
         # and park it on that lot, so the rows share only what the exits
@@ -16905,8 +16811,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # one-second stop-out) is part of a row here, and its commission
         # belongs in that row.
         pool = dreal
-        park = []
-        used = set()
+        park: list[tuple[dict, float]] = []
+        used: set[int] = set()
         for t, root, q in opened:
             rate = _fills_comm.get((account, root))
             lot = _fills_lot_for_entry(account, root, t, used)
@@ -16925,6 +16831,19 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             # Released, it is assigned exactly as it was before.
             _fills_money[account] = pend[-16:]
             return False
+        # Rows cut from their own fills know what they made to within a
+        # commission. A move that is not that — the snapshot a close ahead
+        # of the log, or behind it — is not paid to them: they keep what
+        # their prices give and the move stays pending for the row that
+        # completes it (below: held inside its window, then left to the
+        # settle-up). Paying it anyway is how an ES long that lost
+        # $4,041.86 was logged at +$2,391.13 (Sim101 2026-12-07 12:42: the
+        # move covered a fourth close whose row had not been cut, and was
+        # shared out by the size of each row's estimate).
+        fits = _fills_rows_fit(account, rows, pool)
+        if not fits and park and _fills_rows_fit(account, rows, dreal):
+            pool, park, fits = dreal, [], True      # the entries' commissions are not in this move
+    if waiting and fits:
         _fills_money.pop(account, None)
         for lot, amount in park:
             lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
@@ -17002,14 +16921,13 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         return False
     if _fills_park_late_cost(account, stale, ts):
         return False
-    # Not an entry's late commission. Whatever part of it the rows still
-    # waiting account for is theirs already; only the rest goes on.
-    stale = _fills_net_stale(account, stale)
-    if abs(stale) < 0.005:
-        return False
-    if _fills_park_late_cost(account, stale, ts):
-        return False
-    return _pnl_settle_late(account, stale, date, trades, ts, shape)
+    # Money that waited out its window and fits no row. A commission that
+    # settled late still joins its trade; anything a row's prices cannot
+    # explain is NOT recorded from here (defer): while NinjaTrader's log is
+    # being read the rows carry their own dollars, and what is truly
+    # unaccounted for is found by the settle-up, once the account is flat
+    # and quiet, as the difference between the balance and the rows.
+    return _pnl_settle_late(account, stale, date, trades, ts, shape, defer=True)
 
 
 def _fills_shape(account: str) -> dict[str, int]:
