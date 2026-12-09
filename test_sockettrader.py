@@ -195,6 +195,11 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_last_exec.clear()
     st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
     st._fills_bracket_entry.clear()
+    st._fills_oid_sid.clear(); st._fills_close_asks.clear(); st._fills_close_sid.clear()
+    st._fills_cash.clear()
+    st._fills_replayed = None
+    st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
+    st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
     yield
     st._fills_lots.clear(); st._fills_wait.clear(); st._fills_entries.clear()
@@ -204,6 +209,11 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_last_exec.clear()
     st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
     st._fills_bracket_entry.clear()
+    st._fills_oid_sid.clear(); st._fills_close_asks.clear(); st._fills_close_sid.clear()
+    st._fills_cash.clear()
+    st._fills_replayed = None
+    st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
+    st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
     st.PNL_HISTORY_FILE = original
     st._pnl_history = None
@@ -8378,7 +8388,7 @@ class TestPnlRebuildFromNinjaTraderLog:
     def test_range_backs_up_the_month(self, monkeypatch):
         st._pnl_save(force=True)
         ok, msg, reports = st._pnl_rebuild_range("2026-11-04", self.D)
-        assert ok and "rebuilt 1 trade row" in msg
+        assert ok and "read 1 trade(s) back" in msg and "1 row(s) corrected" in msg
         assert any(p.name.startswith("2026-11.json.bak-rebuild-") for p in st.PNL_DIR.iterdir())
         assert [r["rows"] for r in reports] == [0, 1]
 
@@ -15456,3 +15466,1411 @@ class TestEachExitClosesItsOwnEntry:
         (row,) = [t for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]]
         assert row["qty"] == 2 and row["strategy"] == "NQ-Sides + NQ-Spice"  # its own first, then the oldest
         assert [l["strategy"] for l in st._fills_lots[("Sim101", "NQ")]] == ["NQ-QuickRev"]
+
+
+# ---------------------------------------------------------------------------
+# Signal expiry: every entry envelope carries its own deadline beside the ATI
+# string, and the server sends no close when it comes. SocketTrader keeps the
+# clock and closes THAT signal's trade — its contracts, its stop, its target —
+# on every account that took it, and nothing else those accounts hold.
+# ---------------------------------------------------------------------------
+def _iso_et(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, st.ET).replace(microsecond=0).isoformat()
+
+
+def _entry_envelope(expiry, strategy="mss_de_composite", atm="NQ-MSSComp", side="BUY", minute="08:35",
+                    account="Sim101", **over) -> str:
+    """The wire shape as logged (RAW ENVELOPE, 2026-12-09), field for field."""
+    eid = f"ent:nq_{strategy}:Nasdaq:2026-12-09T{minute}:00-05:00"
+    env = {"type": "signal", "event": "entry", "event_id": eid, "strategy": strategy, "atm_strategy": atm,
+           "instrument": "Nasdaq", "symbol": "NQ 12-26", "symbol_root": "NQ",
+           "direction": "LONG" if side == "BUY" else "SHORT", "action": "LONG" if side == "BUY" else "SHORT",
+           "entry_price": 26568.75, "stop_loss": 26559.25, "target": 26591.25, "rr": 2.37, "contracts": 1,
+           "point_value": 20, "risk_dollars": 190.0, "entry_time": f"2026-12-09T{minute}:00-05:00",
+           "expiry": expiry, "is_live": False,
+           "signal": f"PLACE;{account};NQ 12-26;{side};1;MARKET;;;DAY;;;{atm};{eid}", "ts": 1796823300123}
+    env.update(over)
+    return json.dumps(env)
+
+
+class TestExpiryParsing:
+    def test_the_wire_form_is_iso_8601_with_an_offset(self):
+        assert st.parse_expiry("2026-12-09T15:55:00-05:00") == \
+            datetime(2026, 12, 9, 20, 55, 0, tzinfo=timezone.utc).timestamp()
+
+    def test_an_early_deadline_minutes_after_the_entry(self):
+        """NQ-Spice, 2026-12-09: in at 06:55, expiry 07:06."""
+        assert st.parse_expiry("2026-12-09T07:06:00-05:00") - st.parse_expiry("2026-12-09T06:55:00-05:00") == 660
+
+    @pytest.mark.parametrize("text", ["2026-12-09T20:55:00Z", "2026-12-09T20:55:00+00:00",
+                                      "2026-12-09 15:55:00-05:00", "2026-12-09T15:55:00"])
+    def test_other_spellings_of_the_same_moment(self, text):
+        """A Z, a space, or no offset at all (the publisher's clock is New York)."""
+        assert st.parse_expiry(text) == st.parse_expiry("2026-12-09T15:55:00-05:00")
+
+    def test_a_number_is_seconds_or_milliseconds_since_the_epoch(self):
+        at = st.parse_expiry("2026-12-09T15:55:00-05:00")
+        assert st.parse_expiry(at) == at and st.parse_expiry(int(at * 1000)) == at
+        assert st.parse_expiry(str(int(at))) == at
+
+    @pytest.mark.parametrize("junk", [None, "", "  ", "soon", "2026-12-09T15:55:00-05:0", True, False,
+                                      0, -5, float("nan"), float("inf"), [], {},
+                                      "2026-12-09", 20261209, "20261209", 1555, "15:55"])
+    def test_anything_else_is_no_deadline_and_never_a_guess(self, junk):
+        assert st.parse_expiry(junk) is None
+
+    def test_the_envelope_carries_it_beside_the_strategy(self):
+        env = st.publisher_envelope_of(_entry_envelope("2026-12-09T15:55:00-05:00"))
+        assert env["strategy"] == "mss_de_composite" and env["event"] == "entry"
+        assert env["expiry"] == st.parse_expiry("2026-12-09T15:55:00-05:00")
+
+    def test_an_envelope_without_one_is_what_it_always_was(self):
+        msg = json.loads(_entry_envelope(None))
+        del msg["expiry"]
+        assert st.publisher_envelope_of(json.dumps(msg)) == {
+            "strategy": "mss_de_composite", "event": "entry",
+            "event_id": "ent:nq_mss_de_composite:Nasdaq:2026-12-09T08:35:00-05:00"}
+        assert "expiry" not in st.publisher_envelope_of(_entry_envelope("not a time"))
+
+    def test_a_deadline_on_an_envelope_with_no_strategy_tag_is_still_read(self):
+        env = st.publisher_envelope_of(_entry_envelope("2026-12-09T15:55:00-05:00", strategy=""))
+        assert env["strategy"] == "" and env["expiry"]
+
+
+class TestSignalExpiry:
+    SID = "ent:nq_mss_de_composite:Nasdaq:2026-12-09T08:35:00-05:00"
+    SIG = f"PLACE;Sim101;NQ 12-26;BUY;1;MARKET;;;DAY;;;NQ-MSSComp;{SID}"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_output_dir, monkeypatch):
+        st.active_account = "Sim101"
+        st.follower_accounts = ["SimWhop"]
+        st._closes_dispatched.clear(); st._nt_positions.clear(); st._nt_position_seen.clear()
+        st._nt_orders.clear(); st._nt_unknown_sids.clear(); st._strategy_ledger.clear()
+        st._inflight_opens.clear()
+        monkeypatch.setattr(st, "output_directory", str(tmp_output_dir))
+        monkeypatch.setattr(st, "_snap_latest_ok", None)
+        self.out = tmp_output_dir
+        yield
+        st._closes_dispatched.clear(); st._nt_positions.clear(); st._nt_position_seen.clear()
+        st._nt_orders.clear(); st._nt_unknown_sids.clear(); st._strategy_ledger.clear()
+        st._inflight_opens.clear()
+
+    def files(self, clear=True):
+        paths = sorted(self.out.glob("oif*.txt"))
+        bodies = [f.read_text() for f in paths]
+        if clear:
+            for f in paths:
+                f.unlink()
+        return bodies
+
+    def enter(self, expiry_in=3600.0, sig=None, strategy="mss_de_composite", atm="NQ-MSSComp", **kw):
+        self.at = int(time.time() + expiry_in)
+        env = st.publisher_envelope_of(_entry_envelope(_iso_et(self.at), strategy=strategy, atm=atm))
+        if abs(expiry_in) < 2:                       # the wire form is whole seconds; these tests need less
+            self.at = env["expiry"] = time.time() + expiry_in
+        plans, skipped = st.plan_signal_legs(sig or self.SIG, pub_strategy=atm, envelope=env, **kw)
+        _run_plans(plans)
+        return plans, skipped
+
+    # --- the clock starts when the entry file is written ---
+    def test_every_account_that_took_the_signal_gets_its_own_clock(self):
+        self.enter()
+        bodies = self.files()
+        assert [b.split(";")[0] for b in bodies] == ["PLACE", "PLACE"]
+        assert set(st._expiry_pending) == {("Sim101", self.SID), ("SimWhop", self.SID + "~SimWhop")}
+        rec = st._expiry_pending[("SimWhop", self.SID + "~SimWhop")]
+        assert rec["at"] == self.at and rec["instrument"] == "NQ 12-26" and rec["label"] == "NQ-MSSComp"
+        assert rec["side"] == 1 and rec["qty"] == 1
+
+    def test_nothing_is_closed_before_its_time(self):
+        self.enter()
+        self.files()
+        assert st._expiry_sweep(now=self.at - 0.5) == []
+        assert self.files() == [] and len(st._expiry_pending) == 2
+
+    def test_at_expiry_each_account_closes_that_strategy_by_its_id(self):
+        self.enter()
+        self.files()
+        fired = st._expiry_sweep(now=self.at + 0.2)
+        assert sorted(fired) == [("Sim101", self.SID), ("SimWhop", self.SID + "~SimWhop")]
+        assert sorted(self.files()) == [f"CLOSESTRATEGY;Sim101;;;;;;;;;;;{self.SID}",
+                                        f"CLOSESTRATEGY;SimWhop;;;;;;;;;;;{self.SID}~SimWhop"]
+        assert not st._expiry_pending                       # fired once
+        assert st._expiry_sweep(now=self.at + 5) == [] and self.files() == []
+
+    def test_only_that_strategys_trade_is_closed_a_teammate_on_the_same_contract_stays(self, live_book):
+        """Two strategies long NQ on one account; one signal's time is up.
+        No CLOSEPOSITION (which would take both), no file for the other."""
+        self.enter(expiry_in=600)                           # NQ-MSSComp, 10 minutes
+        first_at = self.at
+        other = "ent:nq_spice:Nasdaq:2026-12-09T08:40:00-05:00"
+        self.enter(expiry_in=7200, strategy="spice", atm="NQ-Spice",
+                   sig=f"PLACE;Sim101;NQ 12-26;BUY;1;MARKET;;;DAY;;;NQ-Spice;{other}")
+        self.files()
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", 2)]), ("SimWhop", 50_000.0, [("NQ DEC26", 2)]))
+        st._expiry_sweep(now=first_at + 0.1)
+        bodies = self.files()
+        assert sorted(bodies) == [f"CLOSESTRATEGY;Sim101;;;;;;;;;;;{self.SID}",
+                                  f"CLOSESTRATEGY;SimWhop;;;;;;;;;;;{self.SID}~SimWhop"]
+        assert not any(b.startswith("CLOSEPOSITION") for b in bodies)
+        assert set(st._expiry_pending) == {("Sim101", other), ("SimWhop", other + "~SimWhop")}
+        # the books know one lot of the two is leaving, and the other still stands
+        stamp, shown, targeted, sids = st._closes_dispatched[("Sim101", "NQ")]
+        assert (shown, targeted, sids) == (2, 1, (self.SID,))
+        assert [r["sid"] for r in st._ledger_entries("Sim101", "NQ 12-26")] == [other]
+
+    def test_two_strategies_expiring_in_the_same_second_are_one_close_event_per_account(self, live_book):
+        """15:55:00 — nearly every signal's deadline."""
+        self.enter(expiry_in=600)
+        at = self.at
+        other = "ent:nq_spice:Nasdaq:2026-12-09T08:40:00-05:00"
+        env = st.publisher_envelope_of(_entry_envelope(_iso_et(at), strategy="spice", atm="NQ-Spice"))
+        plans, _ = st.plan_signal_legs(f"PLACE;Sim101;NQ 12-26;BUY;2;MARKET;;;DAY;;;NQ-Spice;{other}",
+                                       pub_strategy="NQ-Spice", envelope=env)
+        _run_plans(plans)
+        self.files()
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", 3)]), ("SimWhop", 50_000.0, [("NQ DEC26", 3)]))
+        st._expiry_sweep(now=at + 0.1)
+        assert sorted(b for b in self.files() if ";Sim101;" in b) == sorted(
+            [f"CLOSESTRATEGY;Sim101;;;;;;;;;;;{self.SID}", f"CLOSESTRATEGY;Sim101;;;;;;;;;;;{other}"])
+        stamp, shown, targeted, sids = st._closes_dispatched[("Sim101", "NQ")]
+        assert (shown, targeted) == (3, 3) and set(sids) == {self.SID, other}
+
+    def test_an_account_already_flat_there_gets_no_file(self, live_book, caplog):
+        """Its stop or target took it out hours ago."""
+        self.enter()
+        self.files()
+        st._bridge_book = _book(("Sim101", 50_000.0, []), ("SimWhop", 50_000.0, [("NQ DEC26", 1)]))
+        with caplog.at_level(logging.INFO):
+            fired = st._expiry_sweep(now=self.at + 0.1)
+        assert fired == [("SimWhop", self.SID + "~SimWhop")]
+        assert self.files() == [f"CLOSESTRATEGY;SimWhop;;;;;;;;;;;{self.SID}~SimWhop"]
+        assert "already out" in caplog.text and not st._expiry_pending
+
+    def test_flat_but_its_bracket_still_working_is_not_out(self, live_book):
+        """A book that reads flat while NinjaTrader still shows that ATM's
+        stop working (two strategies netted to zero, a read a beat behind):
+        the id is still closed, so the bracket cannot outlive the deadline."""
+        self.enter()
+        self.files()
+        st._bridge_book = _book(("Sim101", 50_000.0, []), ("SimWhop", 50_000.0, []))
+        st._nt_orders[("Sim101", "NQ")] = {"aa11": ("Stop1", "Working", time.time(), 1, "Sell")}
+        assert st._expiry_sweep(now=self.at + 0.1) == [("Sim101", self.SID)]
+
+    def test_with_no_read_to_prove_it_out_the_close_is_written(self):
+        """Bridge off, ATI silent, log not in view: a CLOSESTRATEGY for an
+        entry that is already out is answered "unknown strategy" and does
+        nothing; skipping one that is still on would leave it on."""
+        self.enter()
+        self.files()
+        assert st._expiry_still_on("Sim101", "NQ 12-26") is None
+        assert len(st._expiry_sweep(now=self.at + 0.1)) == 2
+
+    def test_a_stale_dump_that_reads_flat_proves_nothing(self, monkeypatch):
+        self.enter()
+        self.files()
+        old = time.time() - st.RESET_PROOF_FRESH_S - 5
+        monkeypatch.setattr(st, "_snap_latest_ok", {"ok": True, "ts": old, "req_ts": old,
+                                                    "accounts": {"Sim101": {}, "SimWhop": {}}, "positions": []})
+        assert st._expiry_still_on("Sim101", "NQ 12-26") is None
+        fresh = time.time()
+        monkeypatch.setattr(st, "_snap_latest_ok", {"ok": True, "ts": fresh, "req_ts": fresh,
+                                                    "accounts": {"Sim101": {}, "SimWhop": {}}, "positions": []})
+        assert st._expiry_still_on("Sim101", "NQ 12-26", noted=fresh - 3600) is False
+        assert st._expiry_still_on("Sim101", "NQ 12-26", noted=fresh - 5) is True      # may not have filled yet
+
+    def test_the_entry_just_written_is_not_out_because_the_book_has_not_caught_up(self, live_book):
+        """Expiry seconds after the entry: the fill is not on the book yet."""
+        self.enter(expiry_in=1)
+        self.files()
+        st._bridge_book = _book(("Sim101", 50_000.0, []), ("SimWhop", 50_000.0, []))
+        assert len(st._expiry_sweep(now=self.at + 0.1)) == 2
+
+    def test_with_ninjatraders_log_in_view_its_own_entry_order_says_whether_it_is_still_landing(self, live_book,
+                                                                                               monkeypatch):
+        """Twenty seconds after the write, flat on the book, the log being
+        read and showing no Entry in flight there: it was stopped out
+        already, and no file is written for it."""
+        self.enter(expiry_in=20)
+        self.files()
+        monkeypatch.setattr(st, "_nt_tail_seen", self.at + 0.1)
+        st._bridge_book = _book(("Sim101", 50_000.0, []), ("SimWhop", 50_000.0, []))
+        st._bridge_book["ts"] = self.at + 0.1
+        monkeypatch.setattr(time, "time", lambda: self.at + 0.1)
+        assert st._expiry_sweep(now=self.at + 0.1) == [] and not st._expiry_pending
+
+    # --- a signal that arrives after its own deadline ---
+    def test_an_entry_that_arrives_already_expired_is_not_placed(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            plans, skipped = self.enter(expiry_in=-90)
+        assert plans == [] and self.files() == []
+        assert skipped[0][0] == "all accounts" and "signal expired" in skipped[0][1]
+        assert "EXPIRY  entry refused" in caplog.text and not st._expiry_pending
+
+    def test_an_expired_reversal_still_closes_what_stands(self):
+        sig = self.SIG.replace("PLACE;", "REVERSEPOSITION;")
+        plans, skipped = self.enter(expiry_in=-90, sig=sig)
+        assert plans and all(p["command"] == "CLOSEPOSITION" for p in plans)
+        assert all(b.startswith("CLOSEPOSITION;") for b in self.files())
+        assert not st._expiry_pending
+
+    def test_a_delay_rule_that_outlives_the_deadline_writes_nothing(self):
+        st.account_profiles["SimWhop"] = {"default": st._coerce_rule({"delay_ms": 1500})}
+        self.enter(expiry_in=0.8)                               # room for a slow machine to place the leader's
+        bodies = self.files()
+        assert [b.split(";")[1] for b in bodies] == ["Sim101"]          # the leader went at once
+        assert ("SimWhop", self.SID + "~SimWhop") not in st._expiry_pending
+
+    def test_the_traders_own_orders_have_no_deadline(self):
+        self.at = int(time.time() + 600)
+        env = st.publisher_envelope_of(_entry_envelope(_iso_et(self.at)))
+        plans, _ = st.plan_signal_legs(self.SIG, pub_strategy="NQ-MSSComp", envelope=env, manual=True, source="Web")
+        _run_plans(plans)
+        assert self.files() and not st._expiry_pending
+
+    def test_switched_off_it_does_nothing(self, tmp_config):
+        st.save_config({st.EXPIRY_KEY: "off"})
+        plans, skipped = self.enter(expiry_in=-90)                       # not refused
+        assert plans and self.files() and not st._expiry_pending          # and no clock
+
+    # --- the clock stops when the trade is closed some other way ---
+    def test_a_close_of_the_whole_contract_stops_the_clock(self):
+        self.enter()
+        st.fire_close_position("Sim101", "NQ 12-26")
+        assert set(st._expiry_pending) == {("SimWhop", self.SID + "~SimWhop")}
+
+    def test_a_flatten_of_the_account_stops_every_clock_on_it(self):
+        self.enter()
+        st._ledger_clear("SimWhop")
+        assert set(st._expiry_pending) == {("Sim101", self.SID)}
+
+    def test_a_close_by_id_stops_that_clock_only(self):
+        self.enter()
+        st._ledger_prune_sids("Sim101", {self.SID})
+        assert set(st._expiry_pending) == {("SimWhop", self.SID + "~SimWhop")}
+
+    def test_the_contract_going_flat_stops_the_clock_but_not_for_an_entry_still_filling(self, monkeypatch):
+        monkeypatch.setattr(st, "_nt_tail_seen", time.time())
+        self.enter()
+        st._ledger_prune_flat("Sim101", "NQ")                            # written a moment ago: may not have filled
+        assert ("Sim101", self.SID) in st._expiry_pending
+        st._expiry_pending[("Sim101", self.SID)]["noted"] -= st.INFLIGHT_OPEN_TTL_S + 1
+        st._ledger_prune_flat("Sim101", "NQ")
+        assert ("Sim101", self.SID) not in st._expiry_pending
+
+    def test_a_reversal_stops_the_clock_of_what_it_replaced(self):
+        self.enter()
+        new = "ent:nq_spice:Nasdaq:2026-12-09T09:00:00-05:00"
+        st._ledger_note_file({"account": "Sim101", "strat_ident": ("spice", "NQ-Spice"), "expiry": self.at + 60},
+                             f"REVERSEPOSITION;Sim101;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-Spice;{new}")
+        assert {k for k in st._expiry_pending if k[0] == "Sim101"} == {("Sim101", new)}
+
+    # --- a restart keeps every clock ---
+    def test_the_clocks_survive_a_restart(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st._expiry_loaded = True
+        self.enter()
+        self.files()
+        st._expiry_save()
+        saved = json.loads((tmp_path / st.EXPIRY_FILE).read_text())
+        assert {(p["account"], p["sid"]) for p in saved["pending"]} == set(st._expiry_pending)
+        st._expiry_pending.clear(); st._expiry_loaded = False
+        assert st._expiry_load() == 2
+        assert st._expiry_pending[("Sim101", self.SID)]["at"] == self.at
+        assert len(st._expiry_sweep(now=self.at + 0.1)) == 2
+
+    def test_a_deadline_that_passed_while_the_app_was_down_is_acted_on_at_startup(self, tmp_path, monkeypatch,
+                                                                                 live_book):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st._expiry_loaded = True
+        self.enter(expiry_in=30)
+        self.files()
+        st._expiry_save()
+        st._expiry_pending.clear(); st._expiry_loaded = False
+        st._expiry_load()
+        later = self.at + 900
+        # no book yet: wait a moment for the bridge rather than fire blind
+        st._bridge_book = None
+        monkeypatch.setattr(st, "_expiry_loaded_at", later - 1)
+        assert st._expiry_sweep(now=later) == []
+        # the book arrives and shows the trade still on
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", 1)]), ("SimWhop", 50_000.0, []))
+        assert st._expiry_sweep(now=later + 1) == [("Sim101", self.SID)]
+        assert self.files() == [f"CLOSESTRATEGY;Sim101;;;;;;;;;;;{self.SID}"]
+
+    def test_with_no_book_at_all_the_wait_is_bounded(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st._expiry_loaded = True
+        self.enter(expiry_in=30)
+        self.files()
+        st._expiry_save()
+        st._expiry_pending.clear(); st._expiry_loaded = False
+        st._expiry_load()
+        later = self.at + 900
+        monkeypatch.setattr(st, "_expiry_loaded_at", later - st.EXPIRY_BOOT_WAIT_S - 1)
+        assert len(st._expiry_sweep(now=later)) == 2
+
+    def test_the_closes_it_caused_are_remembered_for_a_rebuild(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st._expiry_loaded = True
+        self.enter()
+        st._expiry_sweep(now=self.at + 0.1)
+        st._expiry_save()
+        st._expiry_closed.clear(); st._expiry_loaded = False
+        st._expiry_load()
+        assert st._expiry_was_fired("Sim101", self.SID) and st._expiry_was_fired("SimWhop", self.SID + "~SimWhop")
+        assert not st._expiry_was_fired("Sim101", "someone-else")
+
+    # --- a close file that will not write ---
+    def test_a_close_that_cannot_be_written_is_retried_then_shouted(self, monkeypatch, caplog):
+        self.enter()
+        self.files()
+        monkeypatch.setattr(st, "write_signal_to_file", lambda sig: None)
+        alerts = []
+        monkeypatch.setattr(st, "_dash_set_alert", lambda text, *a, **k: alerts.append(text))
+        with caplog.at_level(logging.ERROR):
+            for i in range(st.EXPIRY_WRITE_TRIES + 1):
+                assert st._expiry_sweep(now=self.at + 1 + i) == []
+        assert not st._expiry_pending
+        assert any("close that trade by hand" in a for a in alerts)
+        assert "close NOT written" in caplog.text
+
+    # --- NinjaTrader's answer ---
+    def lot(self, account, sid, qty=1, strategy="NQ-MSSComp", price=26568.75):
+        return {"qty": qty, "price": price, "ts": time.time() - 600, "strategy": strategy, "role": "",
+                "cost": 0.0, "oid": "e-" + sid[-8:] + account, "sid": sid}
+
+    def test_unknown_strategy_for_a_trade_that_is_gone_is_the_normal_answer(self, caplog):
+        self.enter()
+        st._expiry_sweep(now=self.at + 0.1)
+        self.files()
+        st._nt_unknown_sids[self.SID] = self.at + 0.3
+        with caplog.at_level(logging.INFO):
+            st._expiry_sweep(now=self.at + 1.2)
+        assert "it was already out" in caplog.text and self.files() == []
+
+    def test_unknown_strategy_while_it_is_the_only_thing_held_falls_back_to_the_plain_close(self, live_book, caplog):
+        """NinjaTrader was restarted after the entry and lost the id; the
+        position and its bracket are still there. It is all the account
+        holds on NQ, so CLOSEPOSITION closes exactly that trade."""
+        self.enter()
+        st._fills_lots[("Sim101", "NQ")] = [self.lot("Sim101", self.SID)]
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", 1)]), ("SimWhop", 50_000.0, []))
+        st._expiry_sweep(now=self.at + 0.1)
+        self.files()
+        st._nt_unknown_sids[self.SID] = self.at + 0.3
+        with caplog.at_level(logging.WARNING):
+            st._expiry_sweep(now=self.at + 1.2)
+        bodies = self.files()
+        assert bodies and all(b.startswith("CLOSEPOSITION;Sim101;NQ") for b in bodies)
+        assert "plain close written" in caplog.text
+
+    def test_unknown_strategy_with_a_teammate_on_the_contract_closes_nothing_and_says_so(self, live_book, monkeypatch,
+                                                                                        caplog):
+        self.enter()
+        st._fills_lots[("Sim101", "NQ")] = [self.lot("Sim101", self.SID),
+                                           self.lot("Sim101", "ent:nq_spice:x", strategy="NQ-Spice")]
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ DEC26", 2)]), ("SimWhop", 50_000.0, []))
+        st._expiry_sweep(now=self.at + 0.1)
+        self.files()
+        alerts = []
+        monkeypatch.setattr(st, "_dash_set_alert", lambda text, *a, **k: alerts.append(text))
+        st._nt_unknown_sids[self.SID] = self.at + 0.3
+        with caplog.at_level(logging.ERROR):
+            st._expiry_sweep(now=self.at + 1.2)
+        assert self.files() == []
+        assert any("close that trade by hand" in a for a in alerts) and "NOT closed" in caplog.text
+
+    def test_the_task_wakes_at_the_deadline_and_saves_on_the_way_out(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st.shutdown.clear()
+        self.at = time.time() + 1.6                                      # room for a slow machine to place it first
+        env = st.publisher_envelope_of(_entry_envelope(_iso_et(self.at)))
+        env["expiry"] = self.at                                          # sub-second, for the test's sake
+        plans, _ = st.plan_signal_legs(self.SIG, pub_strategy="NQ-MSSComp", envelope=env)
+        _run_plans(plans)
+        assert len(self.files()) == 2 and len(st._expiry_pending) == 2
+        seen = {"early": None, "wrote": None}
+
+        async def go():
+            task = asyncio.create_task(st.expiry_task())
+            while time.time() < self.at + 4.0 and seen["wrote"] is None:
+                await asyncio.sleep(0.02)
+                bodies = self.files(clear=False)
+                if time.time() < self.at - 0.05:
+                    seen["early"] = bodies
+                elif len(bodies) == 2:
+                    seen["wrote"] = time.time()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(go())
+        assert seen["early"] == []                                       # nothing before its time
+        assert seen["wrote"] is not None and seen["wrote"] - self.at < 0.75      # and not a poll interval late
+        assert sum(b.startswith("CLOSESTRATEGY;") for b in self.files()) == 2
+        saved = json.loads((tmp_path / st.EXPIRY_FILE).read_text())
+        assert saved["pending"] == [] and len(saved["closed"]) == 2
+
+
+class TestAnExpiryCloseTakesOutItsOwnEntry:
+    """The trade log's half of expiry. NinjaTrader answers a CLOSESTRATEGY
+    with a Close order; with two strategies on the contract the log used to
+    close the OLDEST lot whenever a Close filled. The file names an entry by
+    id, the Entry order NinjaTrader submitted for that file is known, so the
+    lot that order opened is the one the Close takes out.
+
+    The entries are Sim101's own, verbatim, 2026-12-09: NQ-Spice short from
+    06:55, NQ-QuickRev and NQ-Sides short at 07:18, NQ-Sides stopped at
+    07:18:20. The Close lines are NinjaTrader's shape for one (2026-12-08
+    06:12:26, a CLOSEPOSITION's), here answering QuickRev's deadline at
+    07:20 — the NEWER of the two lots still on."""
+
+    D = "2026-12-09"
+    BASE = TestEachExitClosesItsOwnEntry.LINES[:24]         # three entries, NQ-Sides stopped out
+    QSID = "ent:nq_quick:Nasdaq:2026-12-09T07:18:00-05:00~Sim101"
+    EXPIRY = [
+        f"2026-12-09 07:20:00:148|1|1|OIF, 'CLOSESTRATEGY;Sim101;;;;;;;;;;;{QSID}' processing",
+        "2026-12-09 07:20:00:164|1|32|Order='60a180f9c508448797927cb0ae8d412b/Sim101' Name='Target1' New state='Cancel submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=26085.25 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC Oco='q1' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:237|1|32|Order='9d823da650764b07a8f2ee28ccf2b44e/Sim101' Name='Stop1' New state='Cancel submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26462.25 Quantity=1 Type='Stop Market' Time in force=GTC Oco='q1' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:290|1|32|Order='60a180f9c508448797927cb0ae8d412b/Sim101' Name='Target1' New state='Cancelled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=26085.25 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC Oco='q1' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:359|1|32|Order='9d823da650764b07a8f2ee28ccf2b44e/Sim101' Name='Stop1' New state='Cancelled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26462.25 Quantity=1 Type='Stop Market' Time in force=GTC Oco='q1' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:416|1|32|Order='c05cce9d61334f53b2137a071cd5b0c2/Sim101' Name='Close' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:536|1|32|Order='c05cce9d61334f53b2137a071cd5b0c2/Sim101' Name='Close' New state='Working' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:553|1|32|Order='c05cce9d61334f53b2137a071cd5b0c2/Sim101' Name='Close' New state='Filled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=1 Fill price=26450.25 Error='No error' Native error=''",
+        "2026-12-09 07:20:00:560|1|8|Execution='6273370903934feea972d9fa82886632' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26450.25 Quantity=1 Market position=Long Operation=Operation_Add Order='c05cce9d61334f53b2137a071cd5b0c2' Time='12/09/2026 07:20:00'",
+        "2026-12-09 07:20:00:575|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26449.5 Quantity=1 Market position=Short Operation=Update",
+    ]
+    SPICE_OUT = TestEachExitClosesItsOwnEntry.SPICE_OUT
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear(); st._bracket_guard_seen.clear()
+        st._nt_unknown_sids.clear()
+        monkeypatch.setattr(st, "_nt_tail_seen", st._nt_log_stamp(self.BASE[0]) + 3600)
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        monkeypatch.setattr(st, "fire_close_position", lambda a, i: None)
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear(); st._nt_unknown_sids.clear()
+
+    def feed(self, lines):
+        for l in lines:
+            st._bracket_guard_event(l, now=st._nt_log_stamp_ms(l) + 0.5)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [(t["strategy"], t["entry"], t["exit"], t["exit_kind"]) for t in day["trades"]]
+
+    def test_every_lot_carries_its_entrys_id(self):
+        self.feed(self.BASE[:21])
+        assert [(l["strategy"], l["sid"].split(":")[1]) for l in st._fills_lots[("Sim101", "NQ")]] == \
+            [("NQ-Spice", "nq_spice"), ("NQ-QuickRev", "nq_quick"), ("NQ-Sides", "nq_sides")]
+
+    def test_the_close_takes_out_the_strategy_that_expired_not_the_oldest_lot(self):
+        st._expiry_closed[("Sim101", self.QSID)] = st._nt_log_stamp_ms(self.EXPIRY[0]) - 0.1
+        self.feed(self.BASE + self.EXPIRY)
+        assert self.rows() == [("NQ-Sides", 26440.0, 26428.0, "stop"),
+                               ("NQ-QuickRev", 26440.25, 26450.25, "expiry")]
+        assert [l["strategy"] for l in st._fills_lots[("Sim101", "NQ")]] == ["NQ-Spice"]
+        self.feed(self.SPICE_OUT)
+        assert self.rows()[-1] == ("NQ-Spice", 26449.5, 26529.25, "stop")
+
+    def test_a_trade_closed_by_its_own_stop_has_no_deadline_left(self):
+        """NQ-Sides was stopped at 07:18:20: its clock stops there and then,
+        so 15:55 has nothing to say about it — while NQ-Spice's and
+        NQ-QuickRev's, still on, keep running."""
+        E = TestEachExitClosesItsOwnEntry
+        sid = lambda name: f"ent:nq_{name}:Nasdaq:2026-12-09T0{'6:55' if name == 'spice' else '7:18'}:00-05:00~Sim101"
+        for name in ("spice", "quick", "sides"):
+            st._expiry_pending[("Sim101", sid(name))] = {"at": time.time() + 3600, "instrument": "NQ 12-26",
+                                                         "label": name, "side": -1, "qty": 1, "noted": time.time()}
+        self.feed(E.LINES[:21])
+        assert len(st._expiry_pending) == 3
+        self.feed(E.SIDES_OUT)
+        assert set(st._expiry_pending) == {("Sim101", sid("spice")), ("Sim101", sid("quick"))}
+
+    def test_a_lot_netted_by_a_hand_order_keeps_its_deadline(self):
+        """A Close nobody asked for by id takes the oldest lot out of the
+        log; that is not proof NQ-Spice's ATM is gone in NinjaTrader."""
+        ssid = "ent:nq_spice:Nasdaq:2026-12-09T06:55:00-05:00~Sim101"
+        st._expiry_pending[("Sim101", ssid)] = {"at": time.time() + 3600, "instrument": "NQ 12-26",
+                                                "label": "NQ-Spice", "side": -1, "qty": 1, "noted": time.time()}
+        self.feed(self.BASE + self.EXPIRY[5:])              # an unasked Close: oldest first
+        assert self.rows()[-1][0] == "NQ-Spice" and ("Sim101", ssid) in st._expiry_pending
+
+    def test_a_scoped_close_that_was_not_an_expiry_reads_close(self):
+        """A publisher's own close of one strategy, or a reset: same lot, plain name."""
+        self.feed(self.BASE + self.EXPIRY)
+        assert self.rows()[-1] == ("NQ-QuickRev", 26440.25, 26450.25, "close")
+
+    def test_a_day_rebuilt_from_the_log_reads_the_same(self):
+        st._expiry_closed[("Sim101", self.QSID)] = st._nt_log_stamp_ms(self.EXPIRY[0]) - 0.1
+        S = st._FillsState(live=False)
+        S.accounts = {"Sim101"}
+        for l in self.BASE + self.EXPIRY + self.SPICE_OUT:
+            st._fills_replay_line(l, S)
+        assert [(r["strategy"], r["entry"], r["exit"], r["exit_kind"]) for r in S.sink] == [
+            ("NQ-Sides", 26440.0, 26428.0, "stop"), ("NQ-QuickRev", 26440.25, 26450.25, "expiry"),
+            ("NQ-Spice", 26449.5, 26529.25, "stop")]
+        assert not st._fills_close_sid and not st._fills_oid_sid          # a rebuild never touches the live state
+
+    def test_it_survives_a_restart_between_the_entry_and_the_deadline(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        self.feed(self.BASE)
+        st._fills_save(force=True)
+        st._fills_lots.clear(); st._nt_orders.clear(); st._fills_oid_label.clear(); st._fills_oid_sid.clear()
+        st._fills_bracket_entry.clear(); st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+        assert st._fills_load() == 2
+        st._expiry_closed[("Sim101", self.QSID)] = st._nt_log_stamp_ms(self.EXPIRY[0]) - 0.1
+        self.feed(self.EXPIRY)
+        assert self.rows()[-1] == ("NQ-QuickRev", 26440.25, 26450.25, "expiry")
+
+    def test_a_close_nobody_asked_for_by_id_still_closes_oldest_first(self):
+        """CLOSEPOSITION, a flatten, Chart Trader's Close button."""
+        self.feed(self.BASE + self.EXPIRY[1:])
+        assert self.rows()[-1] == ("NQ-Spice", 26449.5, 26450.25, "close")
+
+    def test_unknown_strategy_means_no_close_is_coming_for_that_id(self):
+        """The ask is dropped, so a hand close seconds later is not taken for it."""
+        unknown = (f"2026-12-09 07:20:00:150|3|1|OIF, 'CLOSESTRATEGY;Sim101;;;;;;;;;;;{self.QSID}' unknown strategy")
+        self.feed(self.BASE + self.EXPIRY[:1] + [unknown])
+        assert not st._fills_close_asks
+        self.feed(self.EXPIRY[5:])
+        assert self.rows()[-1] == ("NQ-Spice", 26449.5, 26450.25, "close")
+
+    def test_a_close_long_after_the_file_is_not_its_answer(self):
+        late = [l.replace("07:20:00", "07:21:15") for l in self.EXPIRY[5:]]
+        self.feed(self.BASE + self.EXPIRY[:1] + late)
+        assert self.rows()[-1] == ("NQ-Spice", 26449.5, 26450.25, "close")
+
+    def test_two_expiries_at_once_are_answered_in_the_order_ninjatrader_read_them(self):
+        """Both lots short 1: the first Close is the first file's."""
+        ssid = "ent:nq_spice:Nasdaq:2026-12-09T06:55:00-05:00~Sim101"
+        second_ask = self.EXPIRY[0].replace(self.QSID, ssid).replace("00:148", "00:149")
+        close2 = [l.replace("c05cce9d61334f53b2137a071cd5b0c2", "d16ddf0e72445064c2148b182e6465d3")
+                   .replace("6273370903934feea972d9fa82886632", "7384481014045aaab083e0ab93997743")
+                   .replace("26450.25", "26450.5").replace("07:20:00:5", "07:20:00:7") for l in self.EXPIRY[5:9]]
+        flat = "2026-12-09 07:20:00:790|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=0 Quantity=0 Market position=Flat Operation=Remove"
+        self.feed(self.BASE + [self.EXPIRY[0], second_ask] + self.EXPIRY[5:] + close2 + [flat])
+        assert self.rows()[-2:] == [("NQ-QuickRev", 26440.25, 26450.25, "close"),
+                                    ("NQ-Spice", 26449.5, 26450.5, "close")]
+        assert ("Sim101", "NQ") not in st._fills_lots
+
+
+class TestNinjaTradersDollarsAreFirstInFirstOut:
+    """Each row is one strategy's own entry and exit. NinjaTrader's realized
+    P&L is not: it books every closing fill against the OLDEST fill still
+    open on the account, whichever order closed. Sim101, 2026-12-09 (the
+    lines are verbatim): NQ-Sides' stop at 26428 closed NQ-Sides' 26440.00
+    short — $240 — and NinjaTrader booked it against NQ-Spice's 26449.50,
+    $430. The rows must read their own trade, to the cent, while the cash
+    moves the other way round; by the time the account is flat the two
+    have said the same thing."""
+
+    D = "2026-12-09"
+    E = TestEachExitClosesItsOwnEntry
+    COMM = 2.18
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear(); st._bracket_guard_seen.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        monkeypatch.setattr(st, "fire_close_position", lambda a, i: None)
+        st._fills_comm[("Sim101", "NQ")] = self.COMM
+        self.cash = self.real = 0.0
+        self.cash = 50_000.0
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear()
+
+    def feed(self, lines):
+        for l in lines:
+            st._nt_tail_seen = st._nt_log_stamp_ms(l) + 0.5
+            st._bracket_guard_event(l, now=st._nt_log_stamp_ms(l) + 0.5)
+        return st._nt_log_stamp_ms(lines[-1])
+
+    def obs(self, now, held, moved=0.0):
+        self.cash, self.real = round(self.cash + moved, 2), round(self.real + moved, 2)
+        st._nt_tail_seen = now
+        pos = [_ppos("NQ 12-26", held, 26440.0)] if held else []
+        st._pnl_observe(_plive(_prow("Sim101", self.cash, pos, realized=self.real)), now=now)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [t for t in day["trades"] if t["account"] == "Sim101"]
+
+    def enter(self, lines, held):
+        t = self.feed(lines)
+        self.obs(t + 0.6, held, -self.COMM)        # the entry's commission
+        self.obs(t + 5.0, held)                    # parked on its lot
+
+    def exit(self, lines, held, booked):
+        t = self.feed(lines)
+        self.obs(t + 0.6, held, round(booked - self.COMM, 2))
+        self.obs(t + 5.0, held)
+        self.obs(t + 12.0, held)                   # past every hold and window
+
+    def test_the_rows_know_what_ninjatrader_will_book_for_each_exit(self):
+        self.feed(self.E.LINES)
+        assert [(r["strategy"], r["gross"], r.get("nt_delta")) for r in self.rows()] == [
+            ("NQ-Sides", 240.0, 190.0),            # booked against NQ-Spice's 26449.50: $430
+            ("NQ-QuickRev", -455.0, None),         # the oldest left was its own
+            ("NQ-Spice", -1595.0, -190.0)]         # booked against NQ-Sides' 26440.00: -$1,785
+        assert not st._fills_cash                  # flat: nothing left in either view
+
+    def test_every_row_reads_its_own_trade_to_the_cent(self):
+        self.obs(st._nt_log_stamp_ms(self.E.LINES[0]) - 30, 0)
+        self.enter(self.E.SPICE, -1)
+        t = self.feed(self.E.QUICK + self.E.SIDES)
+        self.obs(t + 0.6, -3, -2 * self.COMM)
+        self.obs(t + 5.0, -3)
+        assert [round(l["cost"], 2) for l in st._fills_lots[("Sim101", "NQ")]] == [-2.18, -2.18, -2.18]
+        self.exit(self.E.SIDES_OUT, -2, booked=430.0)             # NinjaTrader: 26449.50 -> 26428
+        self.exit(self.E.QUICK_OUT, -1, booked=-455.0)            # 26440.25 -> 26463
+        self.exit(self.E.SPICE_OUT, 0, booked=-1785.0)            # 26440.00 -> 26529.25
+        rows = self.rows()
+        assert [(r["strategy"], r["entry"], r["exit"], r["pnl"]) for r in rows] == [
+            ("NQ-Sides", 26440.0, 26428.0, 235.64),
+            ("NQ-QuickRev", 26440.25, 26463.0, -459.36),
+            ("NQ-Spice", 26449.5, 26529.25, -1599.36)]
+        assert not any(r.get("approx") or r.get("late") or r.get("unseen") for r in rows)
+        assert round(sum(r["pnl"] for r in rows), 2) == round(self.real, 2)      # and the day adds up
+        assert "Sim101" not in st._fills_money                    # nothing left waiting for a row
+
+    def test_one_tick_apart_is_still_not_the_other_trades_money(self):
+        """The accounts with no NQ-Spice that morning: QuickRev short at
+        26440.25, Sides at 26440.00. Sides' stop is booked against
+        QuickRev's fill — $5 more than Sides made. A commission-sized
+        difference is exactly what used to slip through as "the commission"."""
+        self.obs(st._nt_log_stamp_ms(self.E.QUICK[0]) - 30, 0)
+        t = self.feed(self.E.QUICK + self.E.SIDES)
+        self.obs(t + 0.6, -2, -2 * self.COMM)
+        self.obs(t + 5.0, -2)
+        self.exit(self.E.SIDES_OUT, -1, booked=245.0)             # NinjaTrader: 26440.25 -> 26428
+        self.exit(self.E.QUICK_OUT, 0, booked=-460.0)             # 26440.00 -> 26463
+        assert [(r["strategy"], r["pnl"]) for r in self.rows()] == [("NQ-Sides", 235.64), ("NQ-QuickRev", -459.36)]
+        assert round(sum(r["pnl"] for r in self.rows()), 2) == round(self.real, 2)
+
+    def test_ninjatraders_view_survives_a_restart(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        self.feed(self.E.LINES[:24])                              # NQ-Sides out; Spice and QuickRev on
+        assert st._fills_cash[("Sim101", "NQ")] == [[-1, 26440.25], [-1, 26440.0]]   # NinjaTrader: the two newest fills
+        assert [l["price"] for l in st._fills_lots[("Sim101", "NQ")]] == [26449.5, 26440.25]   # the strategies still on
+        st._fills_save(force=True)
+        st._fills_lots.clear(); st._fills_cash.clear(); st._nt_orders.clear()
+        st._fills_bracket_entry.clear(); st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+        st._fills_load()
+        assert st._fills_cash[("Sim101", "NQ")] == [[-1, 26440.25], [-1, 26440.0]]
+        self.feed(self.E.QUICK_OUT + self.E.SPICE_OUT)
+        assert [(r["strategy"], r.get("nt_delta")) for r in self.rows()[1:]] == [("NQ-QuickRev", None),
+                                                                                  ("NQ-Spice", -190.0)]
+
+    def test_a_view_that_disagrees_with_the_lots_is_rebuilt_from_them(self):
+        """A file saved by an older build has no such list; lots re-seeded
+        from a snapshot leave it stale."""
+        self.feed(self.E.LINES[:21])
+        st._fills_cash[("Sim101", "NQ")] = [[-1, 1.0]]            # nonsense, and the wrong size
+        self.feed(self.E.SIDES_OUT)
+        assert self.rows()[0]["nt_delta"] == 190.0
+        assert st._fills_cash[("Sim101", "NQ")] == [[-1, 26440.25], [-1, 26440.0]]
+
+
+class TestRebuildCorrectsWhatTheLogDisagreesWith:
+    """REBUILD re-reads NinjaTrader's log and holds every recorded row
+    against it. Until 1.0.6 a closing fill was matched to the OLDEST lot,
+    so with two strategies on at once the rows named the wrong entry — and
+    a rebuild of the session in progress kept those rows, because their
+    dollars had come in cleanly. Now a recorded row stands only when the
+    log tells the same story.
+
+    The record below is Sim101's as SocketTrader 1.0.5 wrote it on
+    2026-12-09 (copied from the trader's own 2026-12.json): NQ-Spice
+    credited with NQ-Sides' winning stop, NQ-Sides charged NQ-Spice's
+    319-tick loss, NQ-QuickRev right by luck."""
+
+    D = "2026-12-09"
+    E = TestEachExitClosesItsOwnEntry
+    AS_105 = [   # ts, strategy, entry, exit, opened_ts offsets from the log lines, pnl
+        ("SIDES_OUT", "NQ-Spice", 26449.5, 26428.0, "SPICE", 425.64),
+        ("QUICK_OUT", "NQ-QuickRev", 26440.25, 26463.0, "QUICK", -459.36),
+        ("SPICE_OUT", "NQ-Sides", 26440.0, 26529.25, "SIDES", -1789.36),
+    ]
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear()
+        st._fills_comm[("Sim101", "NQ")] = 2.18
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear()
+
+    def stamp(self, group, which=1):
+        lines = getattr(self.E, group)
+        ex = [l for l in lines if "Execution=" in l][0]
+        return st._nt_log_stamp_ms(ex)
+
+    def record(self, rows=None, net=None, **flags):
+        rows = self.AS_105 if rows is None else rows
+        trades = [{"ts": round(self.stamp(out), 3), "account": "Sim101", "symbol": "NQ", "side": "SHORT", "qty": 1,
+                   "strategy": name, "entry": entry, "exit": exit_, "opened_ts": self.stamp(opened),
+                   "pnl": pnl, "approx": False, "fills": True, "exit_kind": "stop", "cost": -2.18,
+                   "gross": round((entry - exit_) * 20, 2), **flags}
+                  for out, name, entry, exit_, opened, pnl in rows]
+        net = round(sum(t["pnl"] for t in trades), 2) if net is None else net
+        with st._pnl_lock:
+            st._pnl_hot(self.D[:7])[self.D] = {
+                "accounts": {"Sim101": {"start": 50_000.0, "last": round(50_000.0 + net, 2)}}, "trades": trades}
+        return trades
+
+    def rows(self):
+        return [(t["strategy"], t["entry"], t["exit"], t["pnl"])
+                for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]]
+
+    RIGHT = [("NQ-Sides", 26440.0, 26428.0, 235.64), ("NQ-QuickRev", 26440.25, 26463.0, -459.36),
+             ("NQ-Spice", 26449.5, 26529.25, -1599.36)]
+
+    def test_the_fixture_is_what_105_wrote(self):
+        assert [(n, e, x, p) for _o, n, e, x, _s, p in self.AS_105] == [
+            ("NQ-Spice", 26449.5, 26428.0, 425.64), ("NQ-QuickRev", 26440.25, 26463.0, -459.36),
+            ("NQ-Sides", 26440.0, 26529.25, -1789.36)]
+
+    def test_a_past_day_is_corrected_and_still_adds_up(self):
+        self.record()
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert self.rows() == self.RIGHT
+        assert rep["changed"] == 2 and rep["as_recorded"] == []          # QuickRev's row already agreed
+        assert round(sum(r[3] for r in self.rows()), 2) == round(425.64 - 459.36 - 1789.36, 2)
+
+    def test_todays_session_is_corrected_too(self, monkeypatch):
+        """The bug the trader kept hitting: REBUILD on today changed nothing,
+        because rows the live engine had cut "exactly" were never replaced."""
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        self.record()
+        st._pnl_rebuild_day(self.D, lines=self.E.LINES, live=True)
+        assert self.rows() == self.RIGHT
+
+    def test_a_row_the_log_agrees_with_keeps_ninjatraders_exact_dollars(self):
+        """QuickRev's row was right; its $-459.36 is what NinjaTrader booked,
+        not a re-estimate. The same dict stays in the record."""
+        trades = self.record()
+        st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        day = st._pnl_month(self.D[:7])["days"][self.D]["trades"]
+        assert any(t is trades[1] for t in day)
+        assert not any(t is trades[0] or t is trades[2] for t in day)
+
+    def test_a_second_rebuild_changes_nothing(self):
+        self.record()
+        st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        before = [dict(t) for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]]
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert rep["changed"] == 0
+        assert [dict(t) for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]] == before
+
+    def test_right_names_but_another_trades_dollars_are_corrected(self):
+        """Attribution right, money wrong (dollars handed to the wrong row
+        by the old money path): the prices say what the row can read."""
+        rows = [(o, n, e, x, s, p) for (o, _n, _e, _x, _s, p), (n, e, x, _p), s in
+                zip(self.AS_105, self.RIGHT, ("SIDES", "QUICK", "SPICE"))]
+        assert rows[0][1:4] == ("NQ-Sides", 26440.0, 26428.0) and rows[0][5] == 425.64   # $190 too much
+        self.record(rows)
+        st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert self.rows() == self.RIGHT
+
+    def test_a_young_row_in_the_live_session_is_left_alone(self, monkeypatch):
+        """It may still be waiting for NinjaTrader's dollars."""
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        trades = self.record()
+        monkeypatch.setattr(time, "time", lambda: trades[2]["ts"] + 30)   # NQ-Sides' (wrong) row is 30 s old
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES, live=True)
+        day = st._pnl_month(self.D[:7])["days"][self.D]["trades"]
+        assert any(t is trades[2] for t in day)
+        assert rep["waiting"] == 1                   # and the answer says a row was left for next time
+
+    def test_a_row_from_before_the_log_begins_stands(self):
+        """NinjaTrader has no log for the evening the session opened on
+        (2026-11-16: its first file starts mid-session). Those trades are
+        not in the log; they are not wrong either."""
+        early = self.stamp("SPICE") - 6 * 3600
+        trades = self.record()
+        extra = {"ts": early, "account": "Sim101", "symbol": "NQ", "side": "LONG", "qty": 1,
+                 "strategy": "NQ-MSSComp", "entry": 26400.0, "exit": 26410.0, "opened_ts": early - 300,
+                 "pnl": 195.64, "approx": False, "fills": True, "exit_kind": "stop", "gross": 200.0}
+        with st._pnl_lock:
+            day = st._pnl_hot(self.D[:7])[self.D]
+            day["trades"].insert(0, extra)
+            day["accounts"]["Sim101"]["last"] += 195.64
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert self.rows() == [("NQ-MSSComp", 26400.0, 26410.0, 195.64)] + self.RIGHT
+        assert rep["as_recorded"] == []
+
+    def test_a_day_the_log_cannot_account_for_is_left_exactly_as_recorded(self):
+        """Trades were taken out of this day on purpose (2026-12-07, the
+        dead-feed trades, with the balance adjusted to match): the log
+        still has their fills. Rebuilding would bring them back and plug
+        the difference with an "unseen" row. The record adds up as it
+        stands, so it stands."""
+        trades = self.record(self.AS_105[:2])                     # the third trade was removed by hand
+        before = [dict(t) for t in trades]
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert rep["as_recorded"] == ["Sim101"] and rep["changed"] == 0 and rep["unseen"] == 0
+        assert [dict(t) for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]] == before
+
+    def test_a_record_that_never_added_up_still_gets_its_gap_named(self):
+        self.record(self.AS_105[:2], net=1000.0)                  # neither the rows nor the log explain $1,000
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        day = st._pnl_month(self.D[:7])["days"][self.D]["trades"]
+        assert rep["unseen"] == 1 and rep["as_recorded"] == []
+        assert round(sum(t["pnl"] for t in day), 2) == 1000.0
+
+    def test_a_rebuild_while_the_stack_is_half_closed_reads_each_trade_right(self):
+        """NQ-Sides out, NQ-QuickRev and NQ-Spice still on. NinjaTrader has
+        booked $430 (first in, first out); the one row is NQ-Sides' $240.
+        The $190 between them is not a gap — it comes back when NQ-Spice
+        closes — so no "unseen" row is minted and nothing is left ≈."""
+        # 1.0.5's row: "NQ-Spice +425.64". The balance has also paid the two
+        # entries still open their $2.18 each.
+        self.record(self.AS_105[:1], net=round(425.64 - 2 * 2.18, 2))
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES[:24])
+        assert self.rows() == [("NQ-Sides", 26440.0, 26428.0, 235.64)]
+        (row,) = st._pnl_month(self.D[:7])["days"][self.D]["trades"]
+        assert row["nt_delta"] == 190.0 and row["approx"] is False and rep["unseen"] == 0
+
+    def test_commission_paid_by_an_entry_still_open_is_not_charged_to_the_rows_already_closed(self):
+        """Found end to end: after a restart the first trade closed read
+        $2.18 short and the one still open came in `late` by $2.18."""
+        self.record([], net=round(430.0 - 2.18 - 3 * 2.18, 2))    # NinjaTrader: +$430 booked, 4 commissions paid
+        st._pnl_rebuild_day(self.D, lines=self.E.LINES[:24])      # one trade closed, two entries still open
+        assert self.rows() == [("NQ-Sides", 26440.0, 26428.0, 235.64)]   # its own two commissions, nobody else's
+
+    def test_a_row_that_stands_is_counted_in_ninjatraders_dollars_not_its_own(self):
+        """A restart after NQ-Sides' exit: its row (this build's, exact)
+        stands; the other two closed while the app was down and are read
+        back. NinjaTrader booked $430 for the fill NQ-Sides' row shows as
+        $240 — the rebuilt rows must not be handed that $190 to explain."""
+        sides = ("SIDES_OUT", "NQ-Sides", 26440.0, 26428.0, "SIDES", 235.64)
+        self.record([sides], net=round(235.64 - 459.36 - 1599.36, 2), nt_delta=190.0)
+        rep = st._pnl_rebuild_day(self.D, lines=self.E.LINES)
+        assert self.rows() == self.RIGHT and rep["unseen"] == 0 and rep["as_recorded"] == []
+        assert not any(t.get("approx") for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"])
+
+    def test_two_markets_on_one_account_are_charged_at_their_own_rates(self):
+        """Commission is shared by each market's learned rate, not evenly
+        per contract: an MNQ leg does not pay an NQ leg's fee."""
+        st._fills_comm[("Sim101", "MNQ")] = 0.6
+        rows = [{"account": "Sim101", "symbol": "NQ", "qty": 1, "gross": 240.0, "pnl": 0.0},
+                {"account": "Sim101", "symbol": "MNQ", "qty": 2, "gross": 24.0, "pnl": 0.0}]
+        net = round(264.0 - (2 * 2.18 + 2 * 2 * 0.6), 2)
+        assert st._pnl_rebuild_price("Sim101", rows, net) is True
+        assert [r["pnl"] for r in rows] == [235.64, 21.6]
+
+
+class TestRebuildReachesEverySessionTheLogStillHas:
+    """One press of REBUILD: every session NinjaTrader has a log for,
+    today's included — not only the month on screen."""
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_path, monkeypatch):
+        self.logs = tmp_path / "log"
+        self.logs.mkdir()
+        monkeypatch.setattr(st, "_nt_log_dir", lambda: str(self.logs))
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: "2026-12-09")
+
+    def touch(self, *names):
+        for n in names:
+            (self.logs / n).write_text("")
+
+    def test_the_span_runs_from_the_first_log_file_to_the_session_in_progress(self):
+        self.touch("log.20261116.00000.txt", "log.20261116.00000.en.txt", "log.20261209.00000.txt", "Install.xml",
+                   "trace.20261101.00000.txt")
+        assert st._nt_log_first_date() == "2026-11-16"
+        assert st._pnl_rebuild_span() == ("2026-11-16", "2026-12-09")
+
+    def test_it_never_reaches_further_back_than_one_rebuild_may(self):
+        self.touch("log.20260101.00000.txt", "log.20261209.00000.txt")
+        frm, to = st._pnl_rebuild_span()
+        assert to == "2026-12-09"
+        assert (datetime.strptime(to, "%Y-%m-%d") - datetime.strptime(frm, "%Y-%m-%d")).days == \
+            st.FILLS_REBUILD_MAX_DAYS - 1
+
+    def test_no_log_files_no_span(self, monkeypatch):
+        assert st._pnl_rebuild_span() is None
+        ok, msg, _ = st._pnl_rebuild_range()
+        assert not ok and "no log files" in msg
+        monkeypatch.setattr(st, "_nt_log_dir", lambda: None)
+        ok, msg, _ = st._pnl_rebuild_range()
+        assert not ok and "not reachable" in msg
+
+    def test_with_no_dates_every_session_in_the_span_is_rebuilt(self, monkeypatch):
+        self.touch("log.20261207.00000.txt", "log.20261209.00000.txt")
+        seen = []
+        monkeypatch.setattr(st, "_pnl_rebuild_day", lambda d, live=False: (seen.append((d, live)), {
+            "date": d, "rows": 1, "changed": 1 if d.endswith("09") else 0, "replaced": [], "kept": [],
+            "waiting": 2 if d.endswith("09") else 0,
+            "as_recorded": ["Sim101", "SimAI"] if d.endswith("07") else [], "unseen": 0, "note": ""})[1])
+        monkeypatch.setattr(st, "_pnl_backup_shard", lambda m: None)
+        monkeypatch.setattr(st, "_pnl_save", lambda force=False: None)
+        ok, msg, reports = st._pnl_rebuild_range()
+        assert ok and seen == [("2026-12-07", False), ("2026-12-08", False), ("2026-12-09", True)]
+        assert "over 3 session(s) (2026-12-07 to 2026-12-09)" in msg and "1 row(s) corrected" in msg
+        assert "left exactly as recorded" in msg and "2026-12-07 (2 accounts)" in msg
+        assert "2 row(s) closed in the last 2 minutes were left alone" in msg
+
+    def test_the_page_is_told_how_far_back_a_rebuild_reaches(self):
+        self.touch("log.20261116.00000.txt")
+        assert st._pnl_month("2026-12")["rebuild_span"] == ("2026-11-16", "2026-12-09")
+
+
+class TestARestartTakesItsOpenLotsFromTheLog:
+    """Closed and reopened with two strategies on, one of which went out
+    while the app was down. The saved lots say two; NinjaTrader shows one.
+    The snapshot knows only the size, so the survivor used to come back as
+    a single lot at NinjaTrader's average price, named "A + B" — and was
+    logged, when it closed, with an entry it never had. The replay that
+    reads the missed trade back into the record also ends holding the lot
+    that is still open, exactly; the live engine takes it from there.
+
+    Sim101's own lines, 2026-12-09: NQ-Spice and NQ-QuickRev short (NQ-Sides
+    already stopped), the app goes down, QuickRev's deadline closes it."""
+
+    D = "2026-12-09"
+    E = TestEachExitClosesItsOwnEntry
+    X = TestAnExpiryCloseTakesOutItsOwnEntry
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch, tmp_path):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear(); st._bracket_guard_seen.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        monkeypatch.setattr(st, "fire_close_position", lambda a, i: None)
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        st._fills_comm[("Sim101", "NQ")] = 2.18
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear()
+
+    def feed(self, lines):
+        for l in lines:
+            st._nt_tail_seen = st._nt_log_stamp_ms(l) + 0.5
+            st._bracket_guard_event(l, now=st._nt_log_stamp_ms(l) + 0.5)
+
+    def go_down_with_two_on(self):
+        self.feed(self.X.BASE)                                   # Spice + QuickRev on, Sides out
+        st._fills_save(force=True)
+        saved = [dict(l) for l in st._fills_lots[("Sim101", "NQ")]]
+        st._fills_lots.clear(); st._fills_cash.clear(); st._nt_orders.clear(); st._fills_seen_xids.clear()
+        st._fills_oid_label.clear(); st._fills_oid_sid.clear(); st._fills_close_sid.clear()
+        st._fills_bracket_entry.clear(); st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+        return saved
+
+    def come_back(self, log_lines):
+        """The restart: saved lots loaded, then the session's log replayed."""
+        assert st._fills_load() == 2
+        S = st._FillsState(live=False)
+        S.accounts = {"Sim101"}
+        for l in log_lines:
+            st._fills_replay_line(l, S)
+        st._fills_stage_replay(S)
+        return S
+
+    def test_the_survivor_comes_back_as_itself(self, caplog):
+        self.go_down_with_two_on()
+        self.come_back(self.X.BASE + self.X.EXPIRY)              # QuickRev closed while the app was down
+        with caplog.at_level(logging.INFO):
+            assert st._fills_adopt_replay("Sim101", {"NQ": -1}, time.time()) == 1
+        (lot,) = st._fills_lots[("Sim101", "NQ")]
+        assert (lot["strategy"], lot["price"], lot["qty"]) == ("NQ-Spice", 26449.5, -1)
+        assert lot["sid"].startswith("ent:nq_spice") and len(lot["brackets"]) == 2
+        assert round(lot["cost"], 2) == 0.0 or lot["cost"] <= 0          # what was parked on it stays its own
+        assert st._fills_cash[("Sim101", "NQ")] == [[-1, 26440.0]]       # NinjaTrader's view: its newest fill
+        assert "open lots taken from NinjaTrader's log" in caplog.text and "NQ-Spice -1 @ 26449.5" in caplog.text
+        # ...and when it closes, the row is its own entry and exit
+        self.feed(self.X.SPICE_OUT)
+        sides, row = st._pnl_month(self.D[:7])["days"][self.D]["trades"]      # NQ-Sides' is from before the restart
+        assert sides["strategy"] == "NQ-Sides"
+        assert (row["strategy"], row["entry"], row["exit"], row["exit_kind"]) == ("NQ-Spice", 26449.5, 26529.25, "stop")
+        assert row["nt_delta"] == -190.0
+
+    def test_commission_already_parked_on_a_lot_stays_with_it(self):
+        saved = self.go_down_with_two_on()
+        assert [l["strategy"] for l in saved] == ["NQ-Spice", "NQ-QuickRev"]
+        self.come_back(self.X.BASE + self.X.EXPIRY)
+        st._fills_lots[("Sim101", "NQ")][0]["cost"] = -2.18       # NQ-Spice's entry fee, parked before the restart
+        st._fills_adopt_replay("Sim101", {"NQ": -1}, time.time())
+        assert st._fills_lots[("Sim101", "NQ")][0]["cost"] == -2.18
+
+    def test_fills_the_replay_already_counted_are_not_applied_again(self):
+        """The tail joined the file a moment before the replay read it: it
+        hands the close's own lines over a second time."""
+        self.go_down_with_two_on()
+        self.come_back(self.X.BASE + self.X.EXPIRY)
+        self.feed(self.X.EXPIRY)                                  # again, live — even before the lots are taken up
+        assert [t["strategy"] for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]] == ["NQ-Sides"]
+        st._fills_adopt_replay("Sim101", {"NQ": -1}, time.time())
+        assert [l["strategy"] for l in st._fills_lots[("Sim101", "NQ")]] == ["NQ-Spice"]
+        assert [t["strategy"] for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]] == ["NQ-Sides"]   # no new row
+
+    def test_a_replay_that_disagrees_with_the_book_is_not_taken(self):
+        """Something filled since the replay ran, or the log does not reach
+        back to the entry: the usual snapshot rules decide."""
+        self.go_down_with_two_on()
+        self.come_back(self.X.BASE + self.X.EXPIRY)              # the log says 1 short
+        assert st._fills_adopt_replay("Sim101", {"NQ": -2}, time.time()) == 0
+        assert len(st._fills_lots[("Sim101", "NQ")]) == 2
+
+    def test_lots_that_already_match_are_left_alone(self):
+        saved = self.go_down_with_two_on()
+        self.come_back(self.X.BASE)                               # nothing happened while it was down
+        st._fills_lots[("Sim101", "NQ")][0]["cost"] = -2.18
+        assert st._fills_adopt_replay("Sim101", {"NQ": -2}, time.time()) == 0
+        assert st._fills_lots[("Sim101", "NQ")][0]["cost"] == -2.18
+
+    def test_everything_went_out_while_it_was_down(self):
+        self.go_down_with_two_on()
+        self.come_back(self.X.BASE + self.X.EXPIRY + self.X.SPICE_OUT)
+        st._fills_adopt_replay("Sim101", {}, time.time())
+        assert ("Sim101", "NQ") not in st._fills_lots and ("Sim101", "NQ") not in st._fills_cash
+
+    def test_the_snapshot_does_not_reseed_while_the_replay_is_on_its_way(self, monkeypatch):
+        """Boot used to reconcile at once: two saved lots, one contract on
+        the book, one merged lot. Now it waits for the replay."""
+        self.go_down_with_two_on()
+        self.come_back(self.X.BASE + self.X.EXPIRY)
+        now = time.time()
+        row = _prow("Sim101", 50_000.0, [_ppos("NQ 12-26", -1, 26440.0)], realized=0.0)
+        assert st._fills_replay_pending("Sim101")
+        st._fills_sync_book("Sim101", {"NQ": -1}, row, now)
+        assert len(st._fills_lots[("Sim101", "NQ")]) == 2         # not merged
+        st._fills_adopt_replay("Sim101", {"NQ": -1}, now)
+        st._fills_sync_book("Sim101", {"NQ": -1}, row, now + 1)
+        assert [l["strategy"] for l in st._fills_lots[("Sim101", "NQ")]] == ["NQ-Spice"]
+        assert not st._fills_replay_pending("Sim101")
+
+    def test_a_replay_nobody_took_up_goes_stale(self, monkeypatch):
+        self.go_down_with_two_on()
+        S = self.come_back(self.X.BASE + self.X.EXPIRY)
+        st._fills_replayed = (S, time.time() - st.FILLS_ADOPT_WINDOW_S - 1, set())
+        assert not st._fills_replay_pending("Sim101")
+        assert st._fills_adopt_replay("Sim101", {"NQ": -1}, time.time()) == 0 and st._fills_replayed is None
+
+
+    def test_an_entry_the_app_never_saw_fill_carries_its_commission(self):
+        """NQ-QuickRev went in while the app was down: its fee is in the
+        balance and on no lot. Taken from the log, the lot carries it at
+        the rate this account pays, so the row at its exit is whole."""
+        self.feed(self.X.BASE[:7])                                # only NQ-Spice on when the app stops
+        st._fills_save(force=True)
+        st._fills_lots.clear(); st._fills_cash.clear(); st._nt_orders.clear(); st._fills_seen_xids.clear()
+        st._fills_oid_label.clear(); st._fills_oid_sid.clear()
+        st._fills_bracket_entry.clear(); st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+        assert st._fills_load() == 1
+        st._fills_lots[("Sim101", "NQ")][0]["cost"] = -2.18
+        S = st._FillsState(live=False)
+        S.accounts = {"Sim101"}
+        for l in self.X.BASE[:16]:                                # NQ-QuickRev's entry is in the log
+            st._fills_replay_line(l, S)
+        st._fills_stage_replay(S)
+        assert st._fills_adopt_replay("Sim101", {"NQ": -2}, time.time()) == 2
+        assert [(l["strategy"], l["cost"]) for l in st._fills_lots[("Sim101", "NQ")]] == [
+            ("NQ-Spice", -2.18), ("NQ-QuickRev", -2.18)]
+
+
+class TestTheWatchKnowsWhatWasWorkingBeforeItStarted:
+    """SocketTrader is closed and reopened with NQ-Spice and NQ-QuickRev both
+    short (Sim101's own lines, 2026-12-09). The log tail joins NinjaTrader's
+    log at its end, so the two stops — submitted before the restart — are
+    lines it never read. QuickRev then goes out (its signal expires); the
+    position line reads "Quantity=1"; the naked watch knows of no stop and,
+    fifteen seconds later, closes NQ-Spice at market as "1 contract with NO
+    STOP". Its stop was working the whole time.
+
+    Found by running the app end to end across a restart. The orders already
+    working are read back out of the log once, when the tail joins."""
+
+    E = TestEachExitClosesItsOwnEntry
+    X = TestAnExpiryCloseTakesOutItsOwnEntry
+    WORKING = ("2026-12-09 06:55:01:010|1|32|Order='54f6cf9021124fd38d027ce25655fa69/Sim101' Name='Stop1' "
+               "New state='Working' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26529.5 "
+               "Quantity=1 Type='Stop Market' Time in force=GTC Oco='s1' Filled=0 Fill price=0 "
+               "Error='No error' Native error=''")
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_path, tmp_output_dir, monkeypatch):
+        st.active_account = "Sim101"
+        st.output_directory = str(tmp_output_dir)
+        st._nt_orders.clear(); st._nt_positions.clear(); st._uncovered_since.clear()
+        st._nt_position_seen.clear(); st._nt_flat_seen.clear(); st._bracket_fills.clear()
+        st._bracket_guard_seen.clear(); st._closes_dispatched.clear()
+        monkeypatch.setattr(st, "_nt_seed_blind_since", 0.0)
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: "2026-12-09")
+        self.logs = tmp_path / "log"
+        self.logs.mkdir()
+        self.out = tmp_output_dir
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear(); st._uncovered_since.clear()
+        st._closes_dispatched.clear(); st._pnl_open_meta.pop(("Sim101", "NQ"), None)
+
+    def write(self, name, lines):
+        (self.logs / name).write_bytes(("\r\n".join(lines) + "\r\n").encode())
+        return str(self.logs / name)
+
+    def seed(self, path, upto=None):
+        return st._nt_seed_working_orders(str(self.logs), path, os.path.getsize(path) if upto is None else upto)
+
+    def after_the_restart(self):
+        """QuickRev's close, read live; then 20 s of the watch."""
+        st._pnl_open_meta[("Sim101", "NQ")] = {"strategies": ["NQ-Spice"], "ts": 1.0, "avg": 26449.5, "cost": 0.0}
+        for l in self.X.EXPIRY:
+            st._bracket_guard_event(l, now=st._nt_log_stamp_ms(l) + 0.2)
+        t = st._nt_log_stamp_ms(self.X.EXPIRY[-1])
+        st._naked_watch(now=t + 1)
+        return st._naked_watch(now=t + 1 + st.BRACKET_ATTACH_S + 2)
+
+    def test_without_the_read_back_the_survivor_is_flattened(self):
+        """What 1.0.5 does."""
+        assert self.after_the_restart() == ["close"]
+        assert any(p.read_text().startswith("CLOSEPOSITION;Sim101;NQ") for p in self.out.glob("oifclose_*.txt"))
+
+    def test_with_it_the_survivors_own_stop_is_known_and_nothing_is_closed(self):
+        path = self.write("log.20261209.00000.txt", self.X.BASE + [self.WORKING])
+        assert self.seed(path) >= 2                        # NQ-Spice's and NQ-QuickRev's brackets, at least
+        book = st._nt_orders[("Sim101", "NQ")]
+        assert book["54f6cf9021124fd38d027ce25655fa69"][:2] == ("Stop1", "Working")
+        assert "669845270c414a9090131688c5591848" not in book          # NQ-Sides' stop FILLED before the restart
+        assert self.after_the_restart() == []
+        assert not list(self.out.glob("oifclose_*.txt"))
+
+    def test_only_the_part_of_the_file_before_the_tail_took_over_is_read(self):
+        lines = self.X.BASE[:7]                             # NQ-Spice in, its bracket submitted
+        path = self.write("log.20261209.00000.txt", lines + self.X.BASE[7:])
+        upto = len(("\r\n".join(lines) + "\r\n").encode())
+        self.seed(path, upto)
+        names = sorted(v[0] for v in st._nt_orders[("Sim101", "NQ")].values())
+        assert names == ["Stop1", "Target1"]                # NQ-Spice's only: the rest is the tail's to read
+
+    def test_a_file_that_does_not_open_with_ninjatraders_start_continues_the_one_before(self):
+        """Midnight: NinjaTrader keeps running and starts a new day's file.
+        The stop from 23:58 is in yesterday's."""
+        yesterday = [l.replace("2026-12-09", "2026-12-08") for l in self.X.BASE[:7]]
+        self.write("log.20261208.00000.txt", ["2026-12-08 17:59:00:000|2|4|Session Break (Version 8.1.9.1)"] + yesterday)
+        path = self.write("log.20261209.00000.txt", self.X.BASE[7:16])       # NQ-QuickRev, today
+        self.seed(path)
+        assert sorted(v[0] for v in st._nt_orders[("Sim101", "NQ")].values()) == ["Stop1", "Stop1", "Target1", "Target1"]
+
+    def test_a_one_line_session_break_stub_is_not_a_restart(self):
+        """NinjaTrader opens a new roll for a 61-byte "Session Break" stub
+        (a second launch attempt) and keeps running: yesterday evening's
+        stop is still this run's."""
+        yesterday = [l.replace("2026-12-09", "2026-12-08") for l in self.X.BASE[:7]]
+        self.write("log.20261208.00000.txt", ["2026-12-08 17:59:00:000|2|4|Session Break (Version 8.1.9.1)"] + yesterday)
+        self.write("log.20261208.00001.txt", ["2026-12-08 21:00:00:000|2|4|Session Break (Version 8.1.9.1)"])
+        assert os.path.getsize(self.logs / "log.20261208.00001.txt") <= st.NT_LOG_STUB_BYTES
+        path = self.write("log.20261209.00000.txt", self.X.BASE[7:16])
+        self.seed(path)
+        assert len(st._nt_orders[("Sim101", "NQ")]) == 4
+
+    def test_orders_from_before_ninjatrader_itself_restarted_are_not_carried_over(self):
+        self.write("log.20261209.00000.txt", self.X.BASE[:7])
+        path = self.write("log.20261209.00001.txt",
+                          ["2026-12-09 07:10:00:000|2|4|Session Break (Version 8.1.9.1)"] + self.X.BASE[7:16])
+        self.seed(path)
+        assert len(st._nt_orders[("Sim101", "NQ")]) == 2    # NQ-QuickRev's bracket; NQ-Spice's belongs to the old run
+
+    def test_what_the_tail_has_already_learned_is_not_overwritten(self):
+        path = self.write("log.20261209.00000.txt", self.X.BASE[:7])
+        st._nt_orders[("Sim101", "NQ")] = {"54f6cf9021124fd38d027ce25655fa69": ("Stop1", "Filled", 9e9, 1, "Buy to cover")}
+        self.seed(path)
+        assert st._nt_orders[("Sim101", "NQ")]["54f6cf9021124fd38d027ce25655fa69"][1] == "Filled"
+
+    def test_if_the_read_back_fails_older_positions_are_not_judged(self, monkeypatch):
+        """Better blind and quiet than blind and closing protected trades."""
+        monkeypatch.setattr(st, "_nt_seed_blind_since", st._nt_log_stamp_ms(self.X.EXPIRY[0]) - 60)
+        t0 = st._nt_log_stamp_ms(self.E.LINES[0])
+        st._fills_lots[("Sim101", "NQ")] = [
+            {"qty": -1, "price": 26449.5, "ts": t0, "strategy": "NQ-Spice", "role": "", "cost": 0.0, "oid": "x"},
+            {"qty": -1, "price": 26440.25, "ts": t0 + 1380, "strategy": "NQ-QuickRev", "role": "", "cost": 0.0, "oid": "y"}]
+        assert self.after_the_restart() == []
+        assert len(st._fills_lots[("Sim101", "NQ")]) == 1
+        # a position opened AFTER the app started is judged as always
+        st._fills_lots[("Sim101", "NQ")][0]["ts"] = st._nt_log_stamp_ms(self.X.EXPIRY[0]) - 5
+        st._bracket_guard_seen.clear(); st._uncovered_since.clear()
+        t = st._nt_log_stamp_ms(self.X.EXPIRY[-1])
+        st._naked_watch(now=t + 30)
+        assert st._naked_watch(now=t + 30 + st.BRACKET_ATTACH_S + 2) == ["close"]
+
+
+class TestFollowPublisherIsTheDefault:
+    """An install that never chose runs every signal on the ATM template the
+    publisher named for it (when that template is installed) — not all of
+    them on the one fallback template. LOCKED is a choice, made in Setup."""
+
+    def test_an_untouched_install_follows_the_publisher(self):
+        src = inspect.getsource(st)
+        assert re.search(r"^follow_publisher_strategy = True$", src, re.M)
+        assert 'bool(cfg.get("follow_publisher_strategy", True))' in inspect.getsource(st.main)
+
+    def test_the_publishers_template_is_used_when_it_is_installed(self):
+        msg = json.dumps({"signal": "PLACE;Pub;NQ 12-26;BUY;1;MARKET;;;DAY;;;NQ-Sides;sig-1", "ts": 1})
+        with patch.object(st, "validate_strategy", lambda name: True):
+            signal, *_ = st.extract_signal_string(msg, "Sim101", "NQ_Med", follow_publisher=True)
+        assert signal.split(";")[11] == "NQ-Sides"
+
+    def test_the_fallback_is_only_for_a_template_that_is_not_installed(self):
+        msg = json.dumps({"signal": "PLACE;Pub;NQ 12-26;BUY;1;MARKET;;;DAY;;;NQ-Unknown;sig-2", "ts": 1})
+        with patch.object(st, "validate_strategy", lambda name: name == "NQ_Med"):
+            signal, *_ = st.extract_signal_string(msg, "Sim101", "NQ_Med", follow_publisher=True)
+        assert signal.split(";")[11] == "NQ_Med"
+
+    def test_an_explicit_lock_still_locks(self):
+        msg = json.dumps({"signal": "PLACE;Pub;NQ 12-26;BUY;1;MARKET;;;DAY;;;NQ-Sides;sig-3", "ts": 1})
+        with patch.object(st, "validate_strategy", lambda name: True):
+            signal, *_ = st.extract_signal_string(msg, "Sim101", "NQ_Med", follow_publisher=False)
+        assert signal.split(";")[11] == "NQ_Med"
+
+
+class TestAQuickStopOutPaysItsOwnEntryFee:
+    """Two exits reach the account in one realized move. One is a position
+    whose entry commission was parked on it long ago; the other went in and
+    was stopped a second later, so its entry fee is in this same move.
+    Shared by contracts alone, the second trade's entry fee was split with
+    the first: both rows out by $1.09 in opposite directions, the total
+    right. Found by the random end-to-end sessions."""
+
+    D = "2026-12-09"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self):
+        st._fills_comm[("Sim101", "NQ")] = 2.18
+        st._fills_comm[("Sim101", "MNQ")] = 0.65
+
+    def row(self, symbol, qty, gross, cost):
+        return {"account": "Sim101", "symbol": symbol, "side": "LONG", "qty": qty, "gross": gross, "cost": cost,
+                "pnl": 0.0, "fills": True}
+
+    def test_each_row_pays_its_own_two_sides(self):
+        old = self.row("NQ", 1, 200.0, -2.18)          # entry fee already on it
+        quick = self.row("NQ", 1, -100.0, 0.0)         # in and out inside the window
+        pool = round((200.0 - 2.18) + (-100.0 - 2.18 - 2.18), 2)
+        assert st._fills_split_by_fills("Sim101", [old, quick], pool) is True
+        assert (old["pnl"], quick["pnl"]) == (195.64, -104.36)
+
+    def test_a_row_with_one_unparked_lot_among_three(self):
+        one = self.row("NQ", 1, 100.0, -2.18)
+        three = self.row("NQ", 3, -60.0, -4.36)        # two of its three entry fees parked
+        pool = round((100.0 - 2.18) + (-60.0 - 3 * 2.18 - 2.18), 2)
+        assert st._fills_split_by_fills("Sim101", [one, three], pool) is True
+        assert (one["pnl"], three["pnl"]) == (95.64, -73.08)
+
+    def test_two_markets_still_pay_their_own_rates(self):
+        nq = self.row("NQ", 1, 200.0, -2.18)
+        mnq = self.row("MNQ", 2, 20.0, -1.30)
+        pool = round((200.0 - 2.18) + (20.0 - 1.30), 2)
+        assert st._fills_split_by_fills("Sim101", [nq, mnq], pool) is True
+        assert (nq["pnl"], mnq["pnl"]) == (195.64, 17.4)
+
+    def test_a_market_with_no_known_rate_does_not_ride_free(self):
+        """One unknown rate: by contracts, as before — never a zero share."""
+        nq = self.row("NQ", 1, 200.0, -2.18)
+        gc = self.row("GC", 1, 100.0, -2.4)
+        assert st._fills_split_by_fills("Sim101", [nq, gc], round(300.0 - 4.58, 2)) is True
+        assert nq["pnl"] < 200.0 - 2.18 and gc["pnl"] < 100.0 - 2.4
+
+
+class TestAnEntryFillingBesideAnExitKeepsItsOwnFee:
+    """An exit and a new entry book in the same second. The account's
+    realized carries both — the exit's result and the entry's commission —
+    before the entry's fill line has been read, so its lot does not exist
+    yet. The exit's row used to take the lot: $2.18 short on the trade that
+    closed, $2.18 over on the one that had just opened. The move now waits
+    a poll for the entry's line. Found by the random end-to-end sessions."""
+
+    D = "2026-12-09"
+    T = 1796823300.0
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        st._fills_comm[("Sim101", "NQ")] = 2.18
+        self.cash, self.real = 50_000.0, 0.0
+        yield
+
+    def obs(self, held, moved, now):
+        self.cash, self.real = round(self.cash + moved, 2), round(self.real + moved, 2)
+        st._nt_tail_seen = now
+        pos = [_ppos("NQ 12-26", held, 26000.0)] if held else []
+        st._pnl_observe(_plive(_prow("Sim101", self.cash, pos, realized=self.real)), now=now)
+
+    def fill(self, price, qty, mp, oid, stamp):
+        st._nt_tail_seen = stamp
+        return st._fills_on_execution("Sim101", "NQ DEC26", price, qty, mp, oid, stamp)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [t for t in day["trades"] if t["account"] == "Sim101"]
+
+    def test_the_exit_is_paid_what_the_exit_made(self):
+        T = self.T
+        self.obs(0, 0.0, T - 60)
+        self.fill(26000.0, 1, "Long", "entry-a", T - 50)                 # A in
+        self.obs(1, -2.18, T - 49.4)
+        self.obs(1, 0.0, T - 45)                                         # A's fee parked on A
+        assert st._fills_lots[("Sim101", "NQ")][0]["cost"] == -2.18
+        # T: A's stop fills at 25990 AND entry B fills (long 1 at 25990.25); the snapshot has both,
+        # the tail has read only A's exit.
+        self.fill(25990.0, 1, "Short", "stop-a", T)
+        self.obs(1, round(-200.0 - 2.18 - 2.18, 2), T + 0.4)             # exit result, exit fee, B's entry fee
+        (a,) = self.rows()
+        assert "Sim101" in st._fills_money                               # held: a fee here is not A's
+        self.fill(25990.25, 1, "Long", "entry-b", T + 0.1)               # B's line arrives (stamped when it filled)
+        self.obs(1, 0.0, T + 2.4)
+        assert a["pnl"] == -204.36 and not a.get("approx") and not a.get("late")
+        assert [round(l["cost"], 2) for l in st._fills_lots[("Sim101", "NQ")]] == [-2.18]    # B's own fee, on B
+        # ...and B, closed later, reads whole
+        self.fill(26000.25, 1, "Short", "target-b", T + 60)
+        self.obs(0, round(200.0 - 2.18, 2), T + 60.5)
+        self.obs(0, 0.0, T + 65)
+        assert [r["pnl"] for r in self.rows()] == [-204.36, 195.64]
+        assert round(sum(r["pnl"] for r in self.rows()), 2) == round(self.real, 2)
+
+    def test_if_no_entry_turns_up_the_money_is_not_held_for_ever(self):
+        T = self.T
+        self.obs(0, 0.0, T - 60)
+        self.fill(26000.0, 1, "Long", "entry-a", T - 50)
+        self.obs(1, -2.18, T - 49.4)
+        self.obs(1, 0.0, T - 45)
+        self.fill(25990.0, 1, "Short", "stop-a", T)
+        self.obs(0, round(-200.0 - 2.18 - 2.18, 2), T + 0.4)             # a second fee nobody's line explains
+        self.obs(0, 0.0, T + 2.4)
+        self.obs(0, 0.0, T + 4.4)
+        self.obs(0, 0.0, T + 12.0)
+        assert round(sum(r["pnl"] for r in self.rows()), 2) == round(self.real, 2)
+
+    def test_a_plain_exit_is_not_delayed(self):
+        T = self.T
+        self.obs(0, 0.0, T - 60)
+        self.fill(26000.0, 1, "Long", "entry-a", T - 50)
+        self.obs(1, -2.18, T - 49.4)
+        self.obs(1, 0.0, T - 45)
+        self.fill(25990.0, 1, "Short", "stop-a", T)
+        self.obs(0, round(-200.0 - 2.18, 2), T + 0.4)
+        (a,) = self.rows()
+        assert a["pnl"] == -204.36 and "Sim101" not in st._fills_money
+
+    def test_a_one_second_stop_out_is_not_mistaken_for_one(self):
+        """In and out inside one move: both fees are that row's own."""
+        T = self.T
+        self.obs(0, 0.0, T - 60)
+        self.fill(26000.0, 1, "Long", "entry-a", T)
+        self.fill(25990.0, 1, "Short", "stop-a", T + 0.6)
+        self.obs(0, round(-200.0 - 4.36, 2), T + 1.0)
+        (a,) = self.rows()
+        assert a["pnl"] == -204.36 and "Sim101" not in st._fills_money
