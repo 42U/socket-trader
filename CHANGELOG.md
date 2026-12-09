@@ -5,6 +5,26 @@
 Three faults from one live install, 2026-12-07/08. Each has a test built
 from that install's own NinjaTrader log lines.
 
+### Each exit closes its own entry
+- **Cause.** The trade log closed lots oldest-first on each account and
+  contract, whichever order had filled. With two strategies holding the
+  same contract, every exit landed on the wrong one. Sim101, 2026-12-09:
+  NQ-Spice short from 06:55 (stop 320 ticks), NQ-QuickRev (88) and
+  NQ-Sides (44) short from 07:18. NQ-Sides' trailed stop made +48 ticks
+  and was booked to NQ-Spice; NQ-Spice's stop-out was booked to NQ-Sides
+  as a 357-tick loss on a strategy with a 44-tick stop. Dollars right,
+  rows wrong. In 21 days of that install's NinjaTrader logs, 54 of 867
+  rows closed by a stop or target were on the wrong entry; NQ-Sides and
+  NQ-QuickRev, which enter together, were swapped on about half of
+  NQ-Sides' exits.
+- **Fix.** A Stop/Target is tied to its Entry when NinjaTrader first
+  shows it (already done for naming leftover brackets); the tie is now
+  written onto the lots that Entry opened, and a fill by one of those
+  orders closes those lots. A Close, a hand order or a bracket never seen
+  going up closes oldest-first as before. The tie is saved with
+  `open_lots.json`, so it survives a restart, and REBUILD applies it to
+  any day NinjaTrader's log still covers.
+
 ### A position nobody ordered, logged as "Manual"
 - **Cause.** Two strategies took opposite sides of NQ on one account.
   The second entry went out as a plain `PLACE` and netted the first

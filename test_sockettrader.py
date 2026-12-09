@@ -194,6 +194,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_oif_pending.clear(); st._fills_oid_label.clear(); st._fills_money.clear()
     st._fills_last_exec.clear()
     st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+    st._fills_bracket_entry.clear()
     st._bridge_feed = None; st._feed_gate_logged = 0.0
     yield
     st._fills_lots.clear(); st._fills_wait.clear(); st._fills_entries.clear()
@@ -202,6 +203,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_oif_pending.clear(); st._fills_oid_label.clear(); st._fills_money.clear()
     st._fills_last_exec.clear()
     st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+    st._fills_bracket_entry.clear()
     st._bridge_feed = None; st._feed_gate_logged = 0.0
     st.PNL_HISTORY_FILE = original
     st._pnl_history = None
@@ -15307,3 +15309,150 @@ class TestWatchClosedDoesNotSpin:
         (gone, remaining, confirmed), reads = self._watch(monkeypatch, flat)
         assert (gone, remaining, confirmed) == (True, [], True)
         assert len(reads) == 1 and time.time() - t0 < 0.4   # proof is not slowed down
+
+
+
+class TestEachExitClosesItsOwnEntry:
+    """Sim101, 2026-12-09, verbatim from NinjaTrader's log. NQ-Spice sold 1
+    NQ at 06:55 (its template's stop: 320 ticks). At 07:18 NQ-QuickRev
+    (stop 88 ticks) and NQ-Sides (stop 44) each sold 1 more. NQ-Sides'
+    stop trailed into profit and filled at 07:18:20 (+48 ticks);
+    NQ-QuickRev's filled at 07:32:15 (-91); NQ-Spice's at 07:37:52 (-319).
+
+    The trade log closed lots oldest-first, so it read: NQ-Spice +86
+    ticks, NQ-QuickRev -91, NQ-Sides -357 — a 357-tick loss on a strategy
+    with a 44-tick stop that had made money. Same dollars, every row
+    wrong but the one that was right by accident."""
+
+    D = "2026-12-09"
+    LINES = [
+        "2026-12-09 06:55:00:648|1|1|OIF, 'PLACE;Sim101;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-Spice;ent:nq_spice:Nasdaq:2026-12-09T06:55:00-05:00~Sim101' processing",
+        "2026-12-09 06:55:00:664|1|32|Order='97c54201fdf24b00bc51dd7d89107a8c/Sim101' Name='Entry' New state='Submitted' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 06:55:00:821|1|32|Order='97c54201fdf24b00bc51dd7d89107a8c/Sim101' Name='Entry' New state='Filled' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=1 Fill price=26449.5 Error='No error' Native error=''",
+        "2026-12-09 06:55:00:847|1|8|Execution='c15d90ba15f64b98978736cfd1e45f63' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26449.5 Quantity=1 Market position=Short Operation=Operation_Add Order='97c54201fdf24b00bc51dd7d89107a8c' Time='12/09/2026 06:55:00'",
+        "2026-12-09 06:55:00:847|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26449.5 Quantity=1 Market position=Short Operation=Operation_Add",
+        "2026-12-09 06:55:00:848|1|32|Order='54f6cf9021124fd38d027ce25655fa69/Sim101' Name='Stop1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26529.5 Quantity=1 Type='Stop Market' Time in force=GTC Oco='a294dc2cbc314f468e86b466f0422761' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 06:55:00:893|1|32|Order='90cd381140094d2284a9f47b7ed9efb0/Sim101' Name='Target1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=23949.5 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC Oco='a294dc2cbc314f468e86b466f0422761' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:00:473|1|1|OIF, 'PLACE;Sim101;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-QuickRev;ent:nq_quick:Nasdaq:2026-12-09T07:18:00-05:00~Sim101' processing",
+        "2026-12-09 07:18:00:496|1|32|Order='95fbdcb8f03a4073bc6cc7e74a88c9ac/Sim101' Name='Entry' New state='Submitted' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:00:894|1|1|OIF, 'PLACE;Sim101;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-Sides;ent:nq_sides:Nasdaq:2026-12-09T07:18:00-05:00~Sim101' processing",
+        "2026-12-09 07:18:00:919|1|32|Order='49b7faa1f1714054be68b20e30f76e56/Sim101' Name='Entry' New state='Submitted' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:01:165|1|32|Order='95fbdcb8f03a4073bc6cc7e74a88c9ac/Sim101' Name='Entry' New state='Filled' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=1 Fill price=26440.25 Error='No error' Native error=''",
+        "2026-12-09 07:18:01:261|1|8|Execution='66c32c4e522f4df1ac07380c86ac933b' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26440.25 Quantity=1 Market position=Short Operation=Operation_Add Order='95fbdcb8f03a4073bc6cc7e74a88c9ac' Time='12/09/2026 07:18:01'",
+        "2026-12-09 07:18:01:262|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26444.875 Quantity=2 Market position=Short Operation=Update",
+        "2026-12-09 07:18:01:262|1|32|Order='9d823da650764b07a8f2ee28ccf2b44e/Sim101' Name='Stop1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26462.25 Quantity=1 Type='Stop Market' Time in force=GTC Oco='8f5f58472b4043e786b0f7f7d5703371' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:01:365|1|32|Order='60a180f9c508448797927cb0ae8d412b/Sim101' Name='Target1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=26085.25 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC Oco='8f5f58472b4043e786b0f7f7d5703371' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:03:981|1|32|Order='49b7faa1f1714054be68b20e30f76e56/Sim101' Name='Entry' New state='Filled' Instrument='NQ DEC26' Action='Sell' Limit price=0 Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=1 Fill price=26440 Error='No error' Native error=''",
+        "2026-12-09 07:18:04:075|1|8|Execution='0da37b431fdd4dbf8d32ac96a4cdd888' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26440 Quantity=1 Market position=Short Operation=Operation_Add Order='49b7faa1f1714054be68b20e30f76e56' Time='12/09/2026 07:18:04'",
+        "2026-12-09 07:18:04:076|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26443.25 Quantity=3 Market position=Short Operation=Update",
+        "2026-12-09 07:18:04:078|1|32|Order='669845270c414a9090131688c5591848/Sim101' Name='Stop1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26451 Quantity=1 Type='Stop Market' Time in force=GTC Oco='c5a02c2501974a69b212243598d6068b' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:04:181|1|32|Order='b9b6668a27b741338b6418ef7e13500a/Sim101' Name='Target1' New state='Submitted' Instrument='NQ DEC26' Action='Buy to cover' Limit price=26290 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC Oco='c5a02c2501974a69b212243598d6068b' Filled=0 Fill price=0 Error='No error' Native error=''",
+        "2026-12-09 07:18:20:332|1|32|Order='669845270c414a9090131688c5591848/Sim101' Name='Stop1' New state='Filled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26430.25 Quantity=1 Type='Stop Market' Time in force=GTC Oco='c5a02c2501974a69b212243598d6068b' Filled=1 Fill price=26428 Error='No error' Native error=''",
+        "2026-12-09 07:18:20:417|1|8|Execution='e1d9dcb436b24f5aa28e09abd1b2203e' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26428 Quantity=1 Market position=Long Operation=Operation_Add Order='669845270c414a9090131688c5591848' Time='12/09/2026 07:18:20'",
+        "2026-12-09 07:18:20:417|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26440.125 Quantity=2 Market position=Short Operation=Update",
+        "2026-12-09 07:32:15:940|1|32|Order='9d823da650764b07a8f2ee28ccf2b44e/Sim101' Name='Stop1' New state='Filled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26462.25 Quantity=1 Type='Stop Market' Time in force=GTC Oco='8f5f58472b4043e786b0f7f7d5703371' Filled=1 Fill price=26463 Error='No error' Native error=''",
+        "2026-12-09 07:32:15:997|1|8|Execution='ada0baa0d34e49a98c7230e44a9ddf6f' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26463 Quantity=1 Market position=Long Operation=Operation_Add Order='9d823da650764b07a8f2ee28ccf2b44e' Time='12/09/2026 07:32:15'",
+        "2026-12-09 07:32:15:997|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=26440 Quantity=1 Market position=Short Operation=Update",
+        "2026-12-09 07:37:52:171|1|32|Order='54f6cf9021124fd38d027ce25655fa69/Sim101' Name='Stop1' New state='Filled' Instrument='NQ DEC26' Action='Buy to cover' Limit price=0 Stop price=26529.5 Quantity=1 Type='Stop Market' Time in force=GTC Oco='a294dc2cbc314f468e86b466f0422761' Filled=1 Fill price=26529.25 Error='No error' Native error=''",
+        "2026-12-09 07:37:52:246|1|8|Execution='c5625af36d32491bb4a421ceef9fce1d' Instrument='NQ DEC26' Account='Sim101' Exchange=Default Price=26529.25 Quantity=1 Market position=Long Operation=Operation_Add Order='54f6cf9021124fd38d027ce25655fa69' Time='12/09/2026 07:37:52'",
+        "2026-12-09 07:37:52:246|1|64|Instrument='NQ DEC26' Account='Sim101' Average price=0 Quantity=0 Market position=Flat Operation=Remove",
+    ]
+    SPICE, QUICK, SIDES = LINES[:7], LINES[7:9] + LINES[11:16], LINES[9:11] + LINES[16:21]
+    SIDES_OUT, QUICK_OUT, SPICE_OUT = LINES[21:24], LINES[24:27], LINES[27:30]
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear(); st._bracket_guard_seen.clear()
+        monkeypatch.setattr(st, "_nt_tail_seen", st._nt_log_stamp(self.LINES[0]) + 3600)
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        monkeypatch.setattr(st, "fire_close_position", lambda a, i: None)
+        yield
+        st._nt_orders.clear(); st._nt_positions.clear()
+
+    def feed(self, lines):
+        for l in lines:
+            st._bracket_guard_event(l, now=st._nt_log_stamp_ms(l) + 0.5)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [(t["strategy"], t["side"], t["entry"], t["exit"], t["exit_kind"], t["pnl"])
+                for t in day["trades"] if t["account"] == "Sim101"]
+
+    WANT = [("NQ-Sides", "SHORT", 26440.0, 26428.0, "stop", 240.0),         # +48 ticks
+            ("NQ-QuickRev", "SHORT", 26440.25, 26463.0, "stop", -455.0),    # -91 ticks: its 88 and 3 of slippage
+            ("NQ-Spice", "SHORT", 26449.5, 26529.25, "stop", -1595.0)]      # -319 ticks: its own stop
+
+    def test_the_verbatim_lines_are_the_ones_meant(self):
+        assert [l[11:19] for l in self.SIDES_OUT + self.QUICK_OUT + self.SPICE_OUT] == \
+            ["07:18:20"] * 3 + ["07:32:15"] * 3 + ["07:37:52"] * 3
+        assert "NQ-Spice" in self.SPICE[0] and "NQ-QuickRev" in self.QUICK[0] and "NQ-Sides" in self.SIDES[0]
+        assert sorted(self.SPICE + self.QUICK + self.SIDES + self.SIDES_OUT + self.QUICK_OUT + self.SPICE_OUT) \
+            == sorted(self.LINES)
+
+    def test_every_strategy_reads_its_own_stop(self):
+        self.feed(self.LINES)
+        assert self.rows() == self.WANT
+        assert ("Sim101", "NQ") not in st._fills_lots
+
+    def test_each_lot_carries_the_orders_that_protect_it(self):
+        self.feed(self.LINES[:21])
+        lots = st._fills_lots[("Sim101", "NQ")]
+        assert [l["strategy"] for l in lots] == ["NQ-Spice", "NQ-QuickRev", "NQ-Sides"]
+        assert [len(l["brackets"]) for l in lots] == [2, 2, 2]              # its Stop1 and its Target1
+        assert len({b for l in lots for b in l["brackets"]}) == 6           # none shared
+
+    def test_a_day_rebuilt_from_the_log_reads_the_same(self):
+        S = st._FillsState(live=False)
+        S.accounts = {"Sim101"}
+        for l in self.LINES:
+            st._fills_replay_line(l, S)
+        assert [(r["strategy"], r["entry"], r["exit"], r["pnl"]) for r in S.sink] == \
+            [(w[0], w[2], w[3], w[5]) for w in self.WANT]
+        assert not st._fills_bracket_entry                                  # a rebuild never touches the live state
+
+    def test_two_strategies_entered_in_the_same_second_do_not_swap(self):
+        """SimWhop, SimXFAFK and the rest that morning had no NQ-Spice
+        position — just QuickRev and Sides, entered three seconds apart.
+        The log gave Sides' +48 to QuickRev and QuickRev's -91 to Sides."""
+        self.feed(self.QUICK + self.SIDES + self.SIDES_OUT + self.QUICK_OUT)
+        assert self.rows() == self.WANT[:2]
+
+    def test_the_tie_survives_a_restart(self, tmp_path, monkeypatch):
+        """The app is restarted with all three on. Nothing in memory says
+        which stop is whose any more; the lots in open_lots.json do."""
+        monkeypatch.setattr(st, "PNL_DIR", tmp_path)
+        monkeypatch.setattr(st, "_pnl_dir_ready", lambda: True)
+        self.feed(self.LINES[:21])
+        st._fills_save(force=True)
+        st._fills_lots.clear(); st._nt_orders.clear(); st._fills_oid_label.clear()
+        st._fills_bracket_entry.clear(); st._fills_bracket_owner.clear(); st._fills_bracket_claims.clear()
+        assert st._fills_load() == 3
+        self.feed(self.LINES[21:])
+        assert [(r[0], r[2], r[3]) for r in self.rows()] == [(w[0], w[2], w[3]) for w in self.WANT]
+
+    def test_an_order_with_no_entry_of_its_own_still_closes_oldest_first(self):
+        """A Close (or a hand order) is not any one strategy's exit."""
+        as_close = [l.replace("Name='Stop1'", "Name='Close'").replace("591848", "59184f") for l in self.SIDES_OUT]
+        assert as_close[0] != self.SIDES_OUT[0] and as_close[1] != self.SIDES_OUT[1]
+        self.feed(self.LINES[:21] + as_close)
+        assert [(r[0], r[2], r[3], r[4]) for r in self.rows()] == [("NQ-Spice", 26449.5, 26428.0, "close")]
+
+    def test_a_stop_first_seen_long_after_its_entry_falls_back_to_oldest_first(self):
+        """No tie on the lots and none in memory (lots saved by an older
+        build): the fill is applied as it always was rather than guessed."""
+        self.feed(self.LINES[:21])
+        for lot in st._fills_lots[("Sim101", "NQ")]:
+            lot.pop("brackets", None)
+        st._fills_bracket_entry.clear()
+        self.feed(self.SIDES_OUT)
+        assert [(r[0], r[2], r[3]) for r in self.rows()] == [("NQ-Spice", 26449.5, 26428.0)]
+
+    def test_a_stop_larger_than_its_own_lot_takes_the_rest_oldest_first(self):
+        self.feed(self.LINES[:21])
+        st._fills_lots[("Sim101", "NQ")][2]["qty"] = -1                     # NQ-Sides holds 1 ...
+        two = [l.replace("Quantity=1", "Quantity=2").replace("Filled=1", "Filled=2") for l in self.SIDES_OUT[:2]]
+        self.feed(two)                                                      # ... and its stop fills 2
+        (row,) = [t for t in st._pnl_month(self.D[:7])["days"][self.D]["trades"]]
+        assert row["qty"] == 2 and row["strategy"] == "NQ-Sides + NQ-Spice"  # its own first, then the oldest
+        assert [l["strategy"] for l in st._fills_lots[("Sim101", "NQ")]] == ["NQ-QuickRev"]
