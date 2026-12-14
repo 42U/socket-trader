@@ -198,6 +198,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_oid_sid.clear(); st._fills_close_asks.clear(); st._fills_close_sid.clear()
     st._fills_cash.clear()
     st._fills_replayed = None
+    st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -212,6 +213,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_oid_sid.clear(); st._fills_close_asks.clear(); st._fills_close_sid.clear()
     st._fills_cash.clear()
     st._fills_replayed = None
+    st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -16874,3 +16876,336 @@ class TestAnEntryFillingBesideAnExitKeepsItsOwnFee:
         self.obs(0, round(-200.0 - 4.36, 2), T + 1.0)
         (a,) = self.rows()
         assert a["pnl"] == -204.36 and "Sim101" not in st._fills_money
+
+
+# ---------------------------------------------------------------------------
+# Copy sync follows each account's own rules. An account with no rule for a
+# strategy and its entries off, or trading it inverted, or taking a strategy
+# the leader does not, is MEANT to differ from the leader — and was shown
+# under a red OUT OF SYNC banner that said a copy leg had been rejected.
+# Out of sync now means: does not hold what SocketTrader sent IT.
+# ---------------------------------------------------------------------------
+class TestSyncFollowsWhatEachAccountWasSent:
+    SIDES = "ent:nq_sides:Nasdaq:2026-12-14T09:35:00-05:00"
+    SIG = f"PLACE;Leader;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-Sides;{SIDES}"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_output_dir, monkeypatch):
+        st.active_account = "Leader"
+        st.follower_accounts = ["SimAI", "Sim101"]
+        st.account_profiles.clear()
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+        monkeypatch.setattr(st, "output_directory", str(tmp_output_dir))
+        self.out = tmp_output_dir
+        yield
+        st.account_profiles.clear(); st.follower_accounts = []
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+
+    @staticmethod
+    def rules(account, default_on=True, **per_strategy):
+        """{"NQ-Sides": {...}} as keyword names with dashes spelled _"""
+        prof = {"default": st._coerce_rule({"enabled": default_on}), "rules": []}
+        for name, rule in per_strategy.items():
+            prof["rules"].append({"strategies": [name.replace("_", "-")], **rule})
+        st.account_profiles[account] = prof
+
+    def send(self, sig=None, pub="NQ-Sides"):
+        plans, skipped = st.plan_signal_legs(sig or self.SIG, pub_strategy=pub)
+        _run_plans(plans)
+        return {p["account"] for p in plans}, dict(skipped)
+
+    @staticmethod
+    def row(name, role, *positions, realized=0.0):
+        return {"name": name, "role": role, "managed": True, "realized": realized, "session_pnl": 0.0,
+                "working": 0, "stop": None,
+                "positions": [{"account": name, "instrument": i, "qty": q, "avg_price": 26000.0}
+                              for i, q in positions]}
+
+    def sync(self, *rows, now=None):
+        rows = list(rows)
+        if now is not None:
+            real = time.time
+            with patch.object(time, "time", lambda: now):
+                st._annotate_sync(rows)
+        else:
+            st._annotate_sync(rows)
+        return {r["name"]: (r["sync"], r["sync_detail"]) for r in rows}, st._live_totals(rows)
+
+    def age(self, seconds):
+        """Make every leg written so far `seconds` old."""
+        for legs in st._sync_legs.values():
+            for leg in legs.values():
+                leg["ts"] -= seconds
+
+    # --- the trader's case ---
+    def test_an_account_with_no_rule_for_the_strategy_and_entries_off_is_in_sync(self):
+        self.rules("Sim101", default_on=False)                      # entries off; no rule for NQ-Sides
+        sent, skipped = self.send()
+        assert sent == {"Leader", "SimAI"} and "Sim101" in skipped
+        self.age(60)
+        state, totals = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                                  self.row("SimAI", "follower", ("NQ 12-26", -1)),
+                                  self.row("Sim101", "follower"))
+        assert state["Sim101"] == ("in-sync", "") and state["SimAI"] == ("in-sync", "")
+        assert totals["out_of_sync"] == [] and totals["in_sync"] == 2
+
+    def test_an_inverted_account_holding_the_other_side_is_in_sync(self):
+        self.rules("SimAI", NQ_Sides={"direction": "invert"})
+        self.send()
+        self.age(60)
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                             self.row("SimAI", "follower", ("NQ 12-26", 1)),
+                             self.row("Sim101", "follower", ("NQ 12-26", -1)))
+        assert state["SimAI"][0] == "in-sync" and state["Sim101"][0] == "in-sync"
+
+    def test_a_strategy_the_leader_does_not_take_is_in_sync_on_the_accounts_that_do(self):
+        self.rules("Leader", default_on=False)
+        sent, _ = self.send()
+        assert sent == {"SimAI", "Sim101"}
+        self.age(60)
+        state, totals = self.sync(self.row("Leader", "leader"),
+                                  self.row("SimAI", "follower", ("NQ 12-26", -1)),
+                                  self.row("Sim101", "follower", ("NQ 12-26", -1)))
+        assert totals["out_of_sync"] == []
+
+    def test_a_follower_sized_to_micros_holds_the_same_market(self):
+        self.rules("SimAI", NQ_Sides={"size": "micros"})
+        self.send()
+        self.age(60)
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                             self.row("SimAI", "follower", ("MNQ 12-26", -1)),
+                             self.row("Sim101", "follower", ("NQ 12-26", -1)))
+        assert state["SimAI"][0] == "in-sync"
+
+    # --- real failures still show, and say what happened ---
+    def test_a_copy_leg_that_never_filled_is_out_of_sync_with_the_reason(self):
+        self.send()
+        held = (self.row("Leader", "leader", ("NQ 12-26", -1)),
+                self.row("SimAI", "follower", ("NQ 12-26", -1)),
+                self.row("Sim101", "follower"))                     # its entry was rejected
+        state, _ = self.sync(*held)
+        assert state["Sim101"][0] == "in-sync"                       # 0 s: may still be filling
+        self.age(st.SYNC_ENTRY_GRACE_S + 5)
+        state, totals = self.sync(*held)
+        assert state["Sim101"][0] == "out-of-sync"
+        assert "NQ-Sides short NQ was sent 25s ago and never filled, while the leader still holds it" in state["Sim101"][1]
+        assert totals["out_of_sync"] == ["Sim101"]
+        assert totals["out_of_sync_detail"] == [{"name": "Sim101", "detail": state["Sim101"][1]}]
+
+    def test_once_the_leader_is_out_of_it_a_missed_copy_no_longer_matters(self):
+        self.send()
+        self.age(60)
+        st._strategy_ledger.pop(("Leader", "NQ"), None)              # the leader's trade is over
+        state, _ = self.sync(self.row("Leader", "leader"), self.row("SimAI", "follower"),
+                             self.row("Sim101", "follower"))
+        assert state["Sim101"][0] == "in-sync"
+
+    def test_an_entry_still_working_in_ninjatrader_is_not_missing(self, monkeypatch):
+        self.send()
+        self.age(60)
+        monkeypatch.setattr(st, "_nt_entry_in_flight", lambda a, i, now=None: a == "Sim101")
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                             self.row("SimAI", "follower", ("NQ 12-26", -1)), self.row("Sim101", "follower"))
+        assert state["Sim101"][0] == "in-sync"
+
+    def test_a_leg_that_got_in_and_was_stopped_by_its_own_bracket_is_in_sync(self):
+        """Its fill was worse than the leader's; its stop went first."""
+        self.send()
+        legs = (self.row("Leader", "leader", ("NQ 12-26", -1)), self.row("SimAI", "follower", ("NQ 12-26", -1)))
+        self.sync(*legs, self.row("Sim101", "follower", ("NQ 12-26", -1)))      # seen holding it
+        self.age(120)
+        state, _ = self.sync(*legs, self.row("Sim101", "follower"))             # its own stop since
+        assert state["Sim101"][0] == "in-sync"
+
+    def test_the_log_saying_it_filled_is_enough_even_if_no_poll_saw_it(self):
+        self.send()
+        st._sync_mark("Sim101", f"{self.SIDES}~Sim101", landed=True)
+        self.age(120)
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                             self.row("SimAI", "follower", ("NQ 12-26", -1)), self.row("Sim101", "follower"))
+        assert state["Sim101"][0] == "in-sync"
+
+    def test_signals_older_than_a_session_are_dropped(self):
+        self.send()
+        assert st._sync_legs
+        self.age(st.SYNC_LEG_TTL_S + 60)
+        self.sync(self.row("Leader", "leader"), self.row("SimAI", "follower"), self.row("Sim101", "follower"))
+        assert not st._sync_legs
+
+    @pytest.mark.parametrize("log_in_view", [False, True])
+    def test_without_the_log_money_booked_right_after_the_entry_means_it_filled(self, monkeypatch, log_in_view):
+        """No log: a leg its bracket took out between two snapshots was never
+        seen held. Its account's RealizedPnL moved; it filled. With the log
+        in view the fills engine says so itself, and money alone is not
+        taken for it (it could be another strategy's close)."""
+        monkeypatch.setattr(st, "_nt_tail_seen", time.time() if log_in_view else 0.0)
+        legs = (self.row("Leader", "leader", ("NQ 12-26", -1)), self.row("SimAI", "follower", ("NQ 12-26", -1)))
+        self.sync(*legs, self.row("Sim101", "follower", realized=100.0))        # before the signal
+        self.send()
+        self.sync(*legs, self.row("Sim101", "follower", realized=-124.36))      # stopped, unseen
+        self.age(60)
+        state, _ = self.sync(*legs, self.row("Sim101", "follower", realized=-124.36))
+        assert state["Sim101"][0] == ("out-of-sync" if log_in_view else "in-sync")
+
+    def test_without_the_log_a_refused_leg_still_shows(self, monkeypatch):
+        monkeypatch.setattr(st, "_nt_tail_seen", 0.0)
+        legs = (self.row("Leader", "leader", ("NQ 12-26", -1)), self.row("SimAI", "follower", ("NQ 12-26", -1)))
+        self.sync(*legs, self.row("Sim101", "follower", realized=100.0))
+        self.send()
+        self.sync(*legs, self.row("Sim101", "follower", realized=100.0))
+        self.age(60)
+        state, _ = self.sync(*legs, self.row("Sim101", "follower", realized=100.0))
+        assert state["Sim101"][0] == "out-of-sync" and "never filled" in state["Sim101"][1]
+
+    def test_without_the_log_money_long_after_the_entry_is_not_taken_for_it(self, monkeypatch):
+        monkeypatch.setattr(st, "_nt_tail_seen", 0.0)
+        legs = (self.row("Leader", "leader", ("NQ 12-26", -1)), self.row("SimAI", "follower", ("NQ 12-26", -1)))
+        self.sync(*legs, self.row("Sim101", "follower", realized=100.0))
+        self.send()
+        self.age(st.SYNC_ENTRY_GRACE_S + 30)
+        state, _ = self.sync(*legs, self.row("Sim101", "follower", realized=350.0))   # another trade's
+        assert state["Sim101"][0] == "out-of-sync"
+
+    def test_a_close_that_has_not_gone_through_is_out_of_sync(self):
+        self.send()
+        st._note_close_dispatched("Sim101", "NQ", -1, -1)            # the publisher's close, fanned out
+        held = (self.row("Leader", "leader"), self.row("SimAI", "follower"),
+                self.row("Sim101", "follower", ("NQ 12-26", -1)))
+        state, _ = self.sync(*held)
+        assert state["Sim101"][0] == "in-sync"                       # still working
+        state, _ = self.sync(*held, now=time.time() + st.SYNC_CLOSE_GRACE_S + 5)
+        assert state["Sim101"][0] == "out-of-sync"
+        assert "still holds short NQ: the close sent 25s ago has not gone through" in state["Sim101"][1]
+
+    def test_a_scoped_close_of_one_strategy_leaves_the_other_one_explained(self):
+        other = "ent:nq_spice:Nasdaq:2026-12-14T09:40:00-05:00"
+        self.send()
+        self.send(f"PLACE;Leader;NQ 12-26;SELL;1;MARKET;;;DAY;;;NQ-Spice;{other}", pub="NQ-Spice")
+        st._note_close_dispatched("Sim101", "NQ", -2, -1, (f"{self.SIDES}~Sim101",))
+        self.age(60)
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)),
+                             self.row("SimAI", "follower", ("NQ 12-26", -1)),
+                             self.row("Sim101", "follower", ("NQ 12-26", -1)))
+        assert state["Sim101"][0] == "in-sync"
+
+    def test_once_seen_flat_the_close_went_through_and_a_later_position_is_judged_on_its_own(self):
+        self.send()
+        st._note_close_dispatched("Sim101", "NQ", -1, -1)
+        later = time.time() + 60
+        self.sync(self.row("Leader", "leader"), self.row("SimAI", "follower"), self.row("Sim101", "follower"),
+                  now=later)                                         # flat: it went through
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", 1)), self.row("SimAI", "follower"),
+                             self.row("Sim101", "follower", ("NQ 12-26", 1)), now=later + 600)
+        assert state["Sim101"][0] == "in-sync"                       # a copy of what the leader holds
+
+    def test_a_position_socket_trader_never_placed_is_out_of_sync_unless_the_leader_holds_it_too(self):
+        state, _ = self.sync(self.row("Leader", "leader"), self.row("SimAI", "follower", ("ES 12-26", 1)),
+                             self.row("Sim101", "follower"))
+        assert state["SimAI"] == ("out-of-sync", "holds long ES that SocketTrader did not place")
+        state, _ = self.sync(self.row("Leader", "leader", ("ES 12-26", 2)),
+                             self.row("SimAI", "follower", ("ES 12-26", 1)), self.row("Sim101", "follower"))
+        assert state["SimAI"][0] == "in-sync"
+
+    def test_after_a_restart_lots_that_socket_trader_opened_explain_the_position(self):
+        """Nothing in memory says what was sent; the saved lots carry the entry's id."""
+        st._fills_lots[("SimAI", "NQ")] = [{"qty": -1, "price": 26000.0, "ts": time.time() - 3600,
+                                            "strategy": "NQ-Sides", "role": "", "cost": 0.0, "oid": "x",
+                                            "sid": f"{self.SIDES}~SimAI"}]
+        state, _ = self.sync(self.row("Leader", "leader"), self.row("SimAI", "follower", ("NQ 12-26", -1)),
+                             self.row("Sim101", "follower"))
+        assert state["SimAI"][0] == "in-sync"
+
+    def test_round_robin_accounts_are_still_a_rotation(self):
+        state, _ = self.sync(self.row("Leader", "leader", ("NQ 12-26", -1)), self.row("RR1", "round-robin"))
+        assert state["RR1"] == ("rotation", "")
+
+    def test_the_banner_says_why_for_each_account(self):
+        js = st.WEB_UI_HTML if hasattr(st, "WEB_UI_HTML") else inspect.getsource(st)
+        assert "out_of_sync_detail" in js and "A copy leg was rejected or an exit did not land" not in js
+
+
+class TestARealizedDipThatComesBackIsUndone:
+    """2026-12-11 03:33:53: the trader reset NinjaTrader's trade history.
+    Every account's RealizedPnL read $0.00 for six seconds, then its old
+    value again (SocketTrader's own log). The drop was re-baselined as a
+    restart; the return was booked as a transfer of minus the session, and
+    the settle-up minted the session again as an "unobserved fill" on every
+    account — back seconds after every REBUILD."""
+
+    D = "2026-12-11"
+
+    @pytest.fixture(autouse=True, params=["snapshots", "fills"])
+    def engine(self, request, monkeypatch):
+        """Both P&L engines: position snapshots (NinjaTrader's log not in
+        view) and the fills engine (log in view, as on the 12-11 install)."""
+        monkeypatch.setattr(st, "_nt_tail_seen", 0.0 if request.param == "snapshots" else time.time())
+        return request.param
+
+    def obs(self, cash, realized, now, positions=()):
+        st._pnl_observe(_plive(_prow("Sim101", cash, list(positions), realized=realized)),
+                        now=now, session_date=self.D)
+
+    def settle(self, cash, realized, now):
+        for i in range(st.PNL_SETTLE_POLLS + 2):
+            self.obs(cash, realized, now + i * 0.1)
+
+    def trade(self):
+        """The session before the reset: +$1,686.48, settled into its row."""
+        self.settle(54_785.64, 0.0, 100.0)
+        self.settle(56_472.12, 1_686.48, 200.0)
+        self.settle(56_472.12, 1_686.48, 230.0)
+
+    def day(self):
+        return st._pnl_month(self.D[:7])["days"][self.D]
+
+    def acct(self):
+        """The live record itself (the month view is a copy)."""
+        with st._pnl_lock:
+            return st._pnl_hot(self.D[:7])[self.D]["accounts"]["Sim101"]
+
+    def test_the_counter_coming_back_undoes_the_rebaseline(self, caplog):
+        self.trade()
+        rows = [dict(t) for t in self.day()["trades"]]
+        acct = self.acct()
+        assert acct["start_realized"] == 0.0 and not acct.get("adj")
+        with caplog.at_level(logging.INFO):
+            self.obs(56_472.12, 0.0, 300.0)                          # 03:33:53: $0.00
+            assert acct["start_realized"] == -1_686.48               # re-baselined, as before
+            self.obs(56_472.12, 1_686.48, 306.0)                     # 03:33:59: back
+            self.settle(56_472.12, 1_686.48, 310.0)
+        assert acct["start_realized"] == 0.0 and not acct.get("adj")
+        assert [dict(t) for t in self.day()["trades"]] == rows       # no unobserved fill
+        assert round(sum(t["pnl"] for t in self.day()["trades"]), 2) == 1_686.48   # the day, once
+        assert "came back" in caplog.text and "booked as a transfer" not in caplog.text
+
+    def test_a_trade_while_it_was_at_zero_still_counts(self):
+        self.trade()
+        acct = self.acct()
+        self.obs(56_472.12, 0.0, 300.0)
+        self.settle(56_372.12, -100.0, 303.0)                        # a $100 loss on the new counter
+        self.obs(56_372.12, 1_586.48, 340.0)                         # then the old counter comes back
+        self.settle(56_372.12, 1_586.48, 342.0)
+        assert acct["start_realized"] == 0.0 and not acct.get("adj")
+        net = round(acct["last"] - acct["start"] - float(acct.get("adj") or 0), 2)
+        assert net == round(sum(t["pnl"] for t in self.day()["trades"]), 2) == 1_586.48
+
+    def test_a_counter_that_really_restarted_stays_restarted(self):
+        self.trade()
+        acct = self.acct()
+        self.obs(56_472.12, 0.0, 300.0)
+        self.settle(56_472.12, 0.0, 310.0)
+        assert acct["start_realized"] == -1_686.48 and not acct.get("adj")
+
+    def test_the_same_jump_long_after_is_not_taken_for_it(self):
+        self.trade()
+        self.obs(56_472.12, 0.0, 300.0)
+        assert "Sim101" in st._realized_dips
+        self.obs(56_472.12, 0.0, 300.0 + st.REALIZED_RETURN_WINDOW_S + 10)
+        assert "Sim101" not in st._realized_dips
+
+    def test_a_new_session_forgets_the_dip(self):
+        self.trade()
+        self.obs(56_472.12, 0.0, 300.0)
+        st._pnl_observe(_plive(_prow("Sim101", 56_472.12, [], realized=0.0)), now=400.0,
+                        session_date="2026-12-14")
+        assert "Sim101" not in st._realized_dips

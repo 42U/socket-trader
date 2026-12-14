@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.6rc2 — 2026-12-14 (pre-release)
+
+### OUT OF SYNC no longer flags accounts that are not meant to trade a strategy
+- **Cause.** "In sync" compared each follower's positions with the
+  leader's: same markets, same sides. With per-account rules an account
+  is meant to differ — no rule for a strategy with its entries off, a
+  strategy traded inverted, one the leader skips — and every such
+  account put up the red banner saying a copy leg was rejected or an
+  exit did not land, when nothing had gone wrong. In a simulated
+  3-minute session — three followers, one taking only NQ-Sides, one
+  trading two strategies inverted — 1.0.6rc1 read out of sync in 267 of
+  615 follower checks (one a second); none was a fault.
+- **Fix.** Each account is judged against what SocketTrader wrote to it.
+  Out of sync only for: a copy entry written 20 s ago or more that never
+  filled (no fill in NinjaTrader's log, never seen held, nothing still
+  working) while the leader still holds that signal; a close written
+  20 s ago or more that has not gone through; or a position SocketTrader
+  never placed that the leader does not hold either. The banner names
+  each account and the reason ("ES-Trend long ES was sent 28s ago and
+  never filled, while the leader still holds it"). A signal the
+  account's rules or gates skipped expects nothing of it. Without
+  NinjaTrader's log in view, money booked within 20 s of an entry never
+  seen held is taken as that entry filling and stopping out, not as a
+  refusal.
+- Same session, same seed, after the fix: 0 of 615, while the accounts
+  held NQ on different sides for most of it (133 of 205 seconds). A
+  refused copy leg still reads out of sync, with its reason, 20 s after
+  it was sent.
+
+### Resetting NinjaTrader's trade history no longer adds "unobserved fill" rows
+- **Cause.** 2026-12-11 03:33:53: the trade history was reset mid-session.
+  Every account's RealizedPnL read $0.00 for six seconds, then its old
+  value again. The drop was re-baselined as a restart; the return was
+  booked as a transfer of minus the session, and the settle-up minted
+  the session again as an "unobserved fill" on every account — six rows,
+  back seconds after every REBUILD.
+- **Fix.** A drop to zero is remembered for an hour. RealizedPnL coming
+  back by exactly the amount it dropped, the same session, with no fill
+  since and the book unchanged, undoes the re-baseline: nothing is
+  booked, and the log says so. A trade taken while it read zero still
+  counts; a counter that really restarted stays restarted. Both P&L
+  engines (NinjaTrader's log in view, and snapshots only) are tested.
+
 ## 1.0.6rc1 — 2026-12-09 (pre-release)
 
 Faults and gaps from one live install, 2026-12-07 to 12-09. Each has a
