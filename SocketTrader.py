@@ -3883,6 +3883,7 @@ def _reset_verify_on(rule: dict) -> bool:
         return rv == "on"
     return _reset_verify_policy() == "on"
 _strategy_ledger: dict[tuple[str, str], list[dict]] = {}  # (account, ROOT) -> rows
+_ledger_seq = 0     # every row's write order: clocks tick every 15.6 ms on Windows, writes do not wait for them
 _ledger_lock = threading.Lock()   # entry writes run on the loop, flattens in threads
 
 
@@ -3921,7 +3922,10 @@ def _ledger_note_entry(account: str, instrument: str, action: str, qty,
     if reset:
         _expiry_forget(account, None, instrument, keep_sid=sid or "")   # the flip closed what stood there
     _sync_note_leg(account, instrument, action, sid, (ident[1] or ident[0] or "").strip())
+    global _ledger_seq
     with _ledger_lock:
+        _ledger_seq += 1
+        row["seq"] = _ledger_seq
         rows = [] if reset else _ledger_fresh_rows(key)
         rows.append(row)
         _strategy_ledger[key] = rows[-_MAX_LEDGER_ENTRIES:]
@@ -5508,35 +5512,36 @@ async def _reset_close_standing(account: str, instrument: str,
     else:
         sids, written = _reset_write_close(account, instrument, close_twin)
         pending = False
-    written_mono = time.monotonic()        # the ledger's clock: entries written after the close
+    seq_mark = _ledger_seq                 # entries written from here on are newer than this reset
     escalated = not sids and not pending   # a plain close already went out: last resort used
     unread_said = False
     while True:
-        watch_from = time.time()
+        # Whether NinjaTrader had read the close BEFORE this look began — an
+        # order, not a clock comparison: a flat read only counts when it was
+        # taken after NT acted on the close.
+        read_before = _nt_close_read_at(sids, written) is not None if sids else True
         gone, remaining, confirmed = await _reset_watch(account, instrument, close_twin)
         if gone and _nt_entry_in_flight(account, instrument):
             # Flat on the book, but NinjaTrader still has an entry working
             # on this root; it can fill after the cancel (2026-10-14 06:23).
             gone = False
-        if gone and sids and _nt_tail_alive():
-            read_at = _nt_close_read_at(sids, written)
-            if read_at is None:
-                if time.time() - written < RESET_NT_READ_S:
-                    if not unread_said:
-                        unread_said = True
-                        logger.info(f"RESET  account={account}  {instrument} shows flat, but "
-                                    "NinjaTrader has not read the close yet — waiting for it")
-                    await asyncio.sleep(0.25)
-                    continue
-                logger.warning(f"RESET  account={account}  {instrument} — NinjaTrader has not read "
-                               f"the close after {RESET_NT_READ_S:.0f}s; the book shows flat, going on")
-            elif watch_from < read_at:
-                continue          # that flat read predates NT acting on the close: look again
+        if gone and not read_before and _nt_tail_alive():
+            if _nt_close_read_at(sids, written) is not None:
+                continue          # NT read the close during that look: look again
+            if time.time() - written < RESET_NT_READ_S:
+                if not unread_said:
+                    unread_said = True
+                    logger.info(f"RESET  account={account}  {instrument} shows flat, but "
+                                "NinjaTrader has not read the close yet — waiting for it")
+                await asyncio.sleep(0.25)
+                continue
+            logger.warning(f"RESET  account={account}  {instrument} — NinjaTrader has not read "
+                           f"the close after {RESET_NT_READ_S:.0f}s; the book shows flat, going on")
         if gone:
             return True
         if side and confirmed and remaining:
             held = sum(int(p.get("qty") or 0) for p in remaining)
-            later = [r for r in _ledger_entries(account, instrument) if r["ts"] > written_mono]
+            later = [r for r in _ledger_entries(account, instrument) if r.get("seq", 0) > seq_mark]
             same = sum(r["qty"] for r in later if r["side"] == side)
             if held and (held > 0) == (side > 0) and abs(held) <= same:
                 # Entries written since, on this entry's side, account for
