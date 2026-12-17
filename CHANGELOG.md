@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.6rc2 — 2026-12-14 (pre-release)
+## 1.0.6rc2 — 2026-12-17 (pre-release)
 
 ### OUT OF SYNC no longer flags accounts that are not meant to trade a strategy
 - **Cause.** "In sync" compared each follower's positions with the
@@ -28,6 +28,54 @@
   held NQ on different sides for most of it (133 of 205 seconds). A
   refused copy leg still reads out of sync, with its reason, 20 s after
   it was sent.
+
+### The 12:05 bar close: a rejected stop, an extra close, a newer strategy closed
+2026-12-17 12:05:00, four signals in one second, NinjaTrader three
+seconds behind its incoming folder. NinjaTrader's own error ("OCO ID
+cannot be reused") is unchanged: under load it held SimTEST's ATM stop
+in Submitted until NQ had run through it, rejected it, and then refused
+the target for sharing the dead OCO id. What SocketTrader did around it
+was wrong three ways:
+- **The bracket guard closed on top of a close.** Its answer to the
+  rejected stop was a CLOSEPOSITION, written while that strategy's own
+  CLOSESTRATEGY was working and NQ-Cooldown's opposite entry was
+  landing. NinjaTrader sized it from the position it still showed,
+  bought a contract too many, cancelled NQ-Cooldown's stop, and a long
+  1 stood unprotected for 16 s until the naked-position watch closed
+  it. A rejected stop now gets the naked watch's own test: with a close
+  pending or working, or an entry in flight on that market, no second
+  close is written ("action=hold"). The naked watch stays on it and
+  closes the position 15 s after things settle if it is still there
+  with no stop. With nothing in transit the stop's rejection still
+  closes the leg at once, as before.
+- **A reset took a flat book for proof before NinjaTrader had read the
+  close.** SimTEST's reset of NQ-MacroZoneB showed flat at :02 — the
+  entry had not even reached NinjaTrader — and placed NQ-Cooldown's buy
+  right behind the close; the short filled at :04 and the buy netted
+  it. With NinjaTrader's log in view, a reset's flat now counts only
+  after NinjaTrader's log shows it read the CLOSESTRATEGY (or answered
+  "unknown strategy"); after 15 s without that, the book is trusted as
+  before.
+- **An older entry waiting on its reset closed a newer strategy.**
+  Sim101's NQ-MacroZoneB buy waited for its shorts to close while
+  NQ-Cooldown's sell (newer) filled; 26 s later the reset's fallback
+  closed NQ-Cooldown for -$354 and bought at the top of the move. When
+  a newer entry takes the market the other way while an entry waits on
+  its reset, the waiting entry is dropped (LEG SUPERSEDED, a yellow
+  line, not an error): the account follows the newer signal, as a reset
+  always meant. A same-side newer entry is no obstacle; a position no
+  newer entry explains is still watched and closed as before.
+- Rebuilt end to end against a simulated NinjaTrader with the same lag
+  (folder 3 s behind, slow fills, a stop stuck in Submitted, the market
+  running 45 points through it). 1.0.6rc1: the guard's CLOSEPOSITION on
+  SimTEST, Sim101's NQ-Cooldown closed at +24 s and NQ-MacroZoneB bought
+  at the top. This build: the guard holds, NQ-MacroZoneB closes through
+  its own close, NQ-Cooldown enters SimTEST once it is flat and keeps
+  Sim101's short with its stop; no plain close is written.
+- Known, not changed here: when one strategy's exit and another's entry
+  fill within about a second on one account, the entry's commission
+  ($2.18 on NQ) can land on the exit's row. Totals are right; the two
+  rows differ by that commission. Same in 1.0.6rc1.
 
 ### Resetting NinjaTrader's trade history no longer adds "unobserved fill" rows
 - **Cause.** 2026-12-11 03:33:53: the trade history was reset mid-session.

@@ -3858,6 +3858,7 @@ RESET_ESCALATE_S = 20.0       # a position still showing this long after a
                               # CLOSESTRATEGY, with no close working per NT's
                               # log, gets the plain close (closes filled 7–11 s
                               # after the command on the slowest day logged)
+RESET_NT_READ_S = 15.0        # a reset's flat book counts once NT has read the close, or after this
 RESET_CLOSE_BUDGET_S = 60.0   # proof budget per reset; past it the entry is
                               # NOT placed, loudly (_reset_not_placed)
 RESET_VERIFY_KEY = "reset_verify"   # config: "on" (default) | "off" — the global
@@ -5426,13 +5427,50 @@ def _reset_not_placed(account: str, instrument: str, what: str = "RESET"):
         + Style.RESET_ALL, sticky=True)
 
 
+def _plan_side(plan: dict) -> int:
+    """+1 for a BUY entry, -1 for a SELL, 0 when the plan says neither."""
+    act = (plan.get("action") or "").strip().upper()
+    return 1 if act == "BUY" else -1 if act == "SELL" else 0
+
+
+def _reset_superseded(plan: dict, what: str = "LEG"):
+    """An entry overtaken while its reset waited: a newer signal took this
+    market the other way. Not an error — said once, plainly."""
+    account, instrument = plan["account"], plan["instrument"]
+    parts = (plan.get("signal") or "").split(";")
+    name = (parts[11].strip() if len(parts) > 11 else "") or "the entry"
+    logger.info(f"{what} SUPERSEDED  account={account}  {name} {plan.get('action', '')} on "
+                f"{instrument} not placed — a newer signal took this market the other way "
+                "while it waited")
+    _dash_set_alert(
+        Fore.YELLOW + f"  ⚠  {account}: {name} {plan.get('action', '')} {instrument} not placed — "
+        "a newer signal took this market the other way while it waited for the reset"
+        + Style.RESET_ALL)
+    if plan.get("rr_pick"):
+        _rr_return(account)
+
+
 async def _reset_close_standing(account: str, instrument: str,
-                                close_twin: bool = True) -> bool:
+                                close_twin: bool = True, side: int = 0) -> bool | None:
     """Close what (account, root) holds before an opposite-direction entry
     and wait for NinjaTrader to PROVE it flat: one close command, then the
     watch, then — the caller's job — the entry, the moment flat shows.
     Returns True once flat is proven, False when RESET_CLOSE_BUDGET_S ran
     out without proof — and then the caller places NOTHING (_reset_not_placed).
+    None when the entry waiting on this reset (`side`: +1 buy, -1 sell) was
+    overtaken: a NEWER entry went the other way on this root while it
+    waited, so the account now follows that signal and this one is dropped
+    (Sim101 2026-12-17 12:05: NQ-MacroZoneB's buy waited on its reset while
+    NQ-Cooldown's sell filled; 26 s later the reset closed NQ-Cooldown for
+    -$354 and the buy went in at the top of the move). What is left on the
+    entry's own side once the other side is gone is no obstacle: flat
+    enough.
+
+    With NinjaTrader's log in view, a flat book proves nothing until NT has
+    READ the CLOSESTRATEGY (_nt_close_read_at): the entry it closes may not
+    even have been submitted yet (SimTEST, same minute: flat at :02, the
+    entry filled at :04.3, NT read the close at :05.1 — the opposite entry
+    went in behind it and netted the account).
     A close already in flight on the root (this process wrote one within
     RESET_CLOSE_PENDING_S, or NinjaTrader's log shows a Close working) is
     waited for instead of being joined by another.
@@ -5470,15 +5508,50 @@ async def _reset_close_standing(account: str, instrument: str,
     else:
         sids, written = _reset_write_close(account, instrument, close_twin)
         pending = False
+    written_mono = time.monotonic()        # the ledger's clock: entries written after the close
     escalated = not sids and not pending   # a plain close already went out: last resort used
+    unread_said = False
     while True:
+        watch_from = time.time()
         gone, remaining, confirmed = await _reset_watch(account, instrument, close_twin)
         if gone and _nt_entry_in_flight(account, instrument):
             # Flat on the book, but NinjaTrader still has an entry working
             # on this root; it can fill after the cancel (2026-10-14 06:23).
             gone = False
+        if gone and sids and _nt_tail_alive():
+            read_at = _nt_close_read_at(sids, written)
+            if read_at is None:
+                if time.time() - written < RESET_NT_READ_S:
+                    if not unread_said:
+                        unread_said = True
+                        logger.info(f"RESET  account={account}  {instrument} shows flat, but "
+                                    "NinjaTrader has not read the close yet — waiting for it")
+                    await asyncio.sleep(0.25)
+                    continue
+                logger.warning(f"RESET  account={account}  {instrument} — NinjaTrader has not read "
+                               f"the close after {RESET_NT_READ_S:.0f}s; the book shows flat, going on")
+            elif watch_from < read_at:
+                continue          # that flat read predates NT acting on the close: look again
         if gone:
             return True
+        if side and confirmed and remaining:
+            held = sum(int(p.get("qty") or 0) for p in remaining)
+            later = [r for r in _ledger_entries(account, instrument) if r["ts"] > written_mono]
+            same = sum(r["qty"] for r in later if r["side"] == side)
+            if held and (held > 0) == (side > 0) and abs(held) <= same:
+                # Entries written since, on this entry's side, account for
+                # all of it: the other side is gone. Anything they do NOT
+                # explain (a close that over-covered) is still watched.
+                logger.info(f"RESET  account={account}  {instrument} — the other side is gone; "
+                            f"what is left ({held:+d}) is newer entries on this side")
+                return True
+            newer = [r for r in later if r["side"] != side]
+            if held and (held > 0) != (side > 0) and newer:
+                by = newer[-1].get("name") or newer[-1].get("slug") or "a newer entry"
+                logger.warning(f"RESET  account={account}  {instrument} — overtaken: {by} went "
+                               f"{'SELL' if side > 0 else 'BUY'} on this market after this entry's "
+                               "reset began; the account follows the newer signal, this entry is dropped")
+                return None
         elapsed = time.time() - written
         if elapsed >= RESET_CLOSE_BUDGET_S:
             return False
@@ -5853,7 +5926,11 @@ async def _run_deferred_leg(plan: dict, sig_id: str | None = None):
             elif _reset_verify_on(rule):
                 logger.info(f"RESET  account={account}  {plan['instrument']} takes the "
                             f"sequenced close  ({why})")
-                flat = await _reset_close_standing(account, plan["instrument"])
+                flat = await _reset_close_standing(account, plan["instrument"],
+                                                   side=_plan_side(plan))
+                if flat is None:
+                    _reset_superseded(plan)
+                    return
                 if not flat:
                     _reset_not_placed(account, plan["instrument"])
                     if plan.get("rr_pick"):
@@ -5983,7 +6060,12 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                 else:
                     logger.info(f"RESET  account={account}  {plan['instrument']} no longer "
                                 f"flips as one command ({why}) — sequenced close instead")
-                    if not await _reset_close_standing(account, plan["instrument"]):
+                    flat = await _reset_close_standing(account, plan["instrument"],
+                                                       side=_plan_side(plan))
+                    if flat is None:
+                        _reset_superseded(plan)
+                        break
+                    if not flat:
                         _reset_not_placed(account, plan["instrument"])
                         break
         path = write_signal_to_file(sig)
@@ -11990,6 +12072,7 @@ _NT_BRACKET_FILL_RE = re.compile(
 _NT_UNKNOWN_SID_RE = re.compile(
     r"\|3\|1\|OIF, 'CLOSESTRATEGY;[^']*;(?P<sid>[^;']+)' unknown strategy")
 _nt_unknown_sids: dict[str, float] = {}   # strategy id -> NT's stamp on that answer
+_nt_close_reads: dict[str, float] = {}    # strategy id -> when NT's log shows it READ our CLOSESTRATEGY
 # NinjaTrader's own word that it could not close a position: an error-level
 # (|0|) position-category (|64|) line. 2026-11-03 23:35:17 "Close operation
 # failed. Operation timed out. Manually close your position" — NT's order
@@ -12124,6 +12207,23 @@ def _nt_stop_qty(account: str, instrument: str, side: int = 0) -> int:
             continue
         total += qty
     return total
+
+
+def _nt_close_read_at(sids: list[str], since: float) -> float | None:
+    """When NinjaTrader's log shows it had READ the CLOSESTRATEGY for every
+    one of these ids written at `since` — processed it, or answered "unknown
+    strategy" — or None while any is still unread. NinjaTrader works its
+    incoming folder in order and can fall seconds behind it (2026-12-17
+    12:05: files written at :02 were read at :05.1 and :05.5); until it has
+    read the close, a flat book says nothing about the entry the close is for."""
+    cutoff = since - 2.0      # NT stamps with its own clock; a hair early still counts
+    stamps = []
+    for sid in sids:
+        t = max(_nt_close_reads.get(sid, 0.0), _nt_unknown_sids.get(sid, 0.0))
+        if t < cutoff:
+            return None
+        stamps.append(t)
+    return max(stamps) if stamps else None
 
 
 def _nt_reported_unknown(sids: list[str], since: float) -> bool:
@@ -12274,6 +12374,46 @@ def _bracket_guard_act(acct: str, instrument: str, key: str, reason: str,
     return "alert"
 
 
+def _bracket_guard_in_transit(acct: str, instrument: str, now: float) -> str:
+    """Why a close must NOT be written on (account, root) right now, or "".
+    The naked watch's own test: a close this process wrote that nothing has
+    proven done, a Close NinjaTrader's log shows working, or an Entry still
+    in flight there. A CLOSEPOSITION read by NinjaTrader inside that window
+    closes the position it SHOWS — before the working close or the landing
+    entry has filled — and the second close opens the other side, naked
+    (SimTEST 2026-12-17 12:05:08: the ATM stop on NQ-MacroZoneB's short was
+    rejected while that strategy's CLOSESTRATEGY and NQ-Cooldown's opposite
+    entry were both working; the guard's CLOSEPOSITION bought a contract
+    more, cancelled NQ-Cooldown's stop, and a long 1 stood unprotected for
+    16 s until the naked watch closed it)."""
+    if _close_pending(acct, instrument, now):
+        return "a close is already working on it"
+    if _nt_close_in_flight(acct, instrument, now - RESET_CLOSE_PENDING_S):
+        return "NinjaTrader shows a Close order working on it"
+    if _nt_entry_in_flight(acct, instrument, now):
+        return "another entry is landing on it"
+    return ""
+
+
+def _bracket_guard_hold(acct: str, instrument: str, key: str, why: str,
+                        moving: str, now: float) -> str | None:
+    """A rejected stop on a position that is already on its way out (or
+    about to be netted): say so once, write nothing. The naked watch stays
+    on it — if the position is still there without a stop once nothing is
+    moving, BRACKET_ATTACH_S later, it closes it."""
+    if key in _bracket_guard_seen:
+        return None
+    _bracket_guard_seen[key] = now
+    _dash_set_alert(
+        Fore.YELLOW +
+        f"  ⚠  {acct} {instrument}: NinjaTrader rejected the ATM stop ({why}) — {moving}; "
+        f"no second close (closed if it is still open with no stop {BRACKET_ATTACH_S:.0f}s "
+        "after that settles)" + Style.RESET_ALL)
+    logger.warning(f"BRACKET GUARD  account={acct}  {instrument}  NinjaTrader REJECTED the ATM stop "
+                   f"({why})  action=hold — {moving}; no second close, the naked watch stays on it")
+    return "hold"
+
+
 def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
     """Act on one NT log line: a rejected ATM bracket order, or a bracket
     fill that OPENED a position.
@@ -12294,6 +12434,9 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         return None
     cs = _NT_CLOSESTRATEGY_RE.search(line)
     if cs:
+        _nt_close_reads[cs["sid"]] = _nt_log_stamp_ms(line) or now
+        if len(_nt_close_reads) > 256:
+            _nt_close_reads.pop(min(_nt_close_reads, key=_nt_close_reads.get), None)
         _fills_note_close_ask(cs["acct"], cs["sid"], _nt_log_stamp_ms(line) or now)
         return None
     cf = _NT_CLOSE_FAILED_RE.search(line)
@@ -12360,6 +12503,10 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         err = _NT_NATIVE_ERR_RE.search(line)
         why = (err.group(1) if err else "rejected").rstrip(".")
         is_stop = _nt_is_stop_name(m["name"])
+        if is_stop and policy == "close":
+            moving = _bracket_guard_in_transit(m["acct"], instrument, now)
+            if moving:
+                return _bracket_guard_hold(m["acct"], instrument, key, why, moving, now)
         return _bracket_guard_act(
             m["acct"], instrument, key, now=now,
             reason=f"NinjaTrader REJECTED the ATM {'stop' if is_stop else 'target'} ({why})",
@@ -19671,7 +19818,12 @@ async def _sequenced_flip(plan: dict):
     then place — the entry is not written without that proof."""
     account, instrument, qty = plan["account"], plan["instrument"], plan["qty"]
     try:
-        if not await _reset_close_standing(account, instrument, close_twin=False):
+        flat = await _reset_close_standing(account, instrument, close_twin=False,
+                                           side=_plan_side(plan))
+        if flat is None:
+            _reset_superseded(plan, "WEB REVERSE")
+            return
+        if not flat:
             _reset_not_placed(account, instrument, "WEB REVERSE")
             return
         await _write_entry_tranches(plan, [qty], None, quiet=True)

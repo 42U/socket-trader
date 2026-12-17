@@ -199,6 +199,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_cash.clear()
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
+    st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -214,6 +215,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_cash.clear()
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
+    st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -17209,3 +17211,234 @@ class TestARealizedDipThatComesBackIsUndone:
         st._pnl_observe(_plive(_prow("Sim101", 56_472.12, [], realized=0.0)), now=400.0,
                         session_date="2026-12-14")
         assert "Sim101" not in st._realized_dips
+
+
+class TestTheBarCloseBurstOf20261217:
+    """12:05:00 bar close, four signals in one second. SimTEST: NQ-MacroZoneB's
+    short (inverted) was reset away for NQ-Cooldown's buy; NinjaTrader, three
+    seconds behind its incoming folder, held the ATM stop in Submitted until
+    the market had run through it, rejected it, and refused the target for
+    reusing the dead OCO id. The bracket guard then wrote a CLOSEPOSITION on
+    top of the strategy's own working close and the landing buy: a contract
+    too many was bought, NQ-Cooldown's stop was cancelled, and a long 1 stood
+    unprotected for 16 s. Sim101: NQ-MacroZoneB's buy waited on its reset
+    while NQ-Cooldown's sell (newer) filled; the reset then closed
+    NQ-Cooldown for -$354 and bought at the top of the move, 28 s late."""
+
+    STOP_REJ = ("2026-12-17 12:05:08:143|1|32|Order='1f553a10d2d8485196448f814ce43d0f/SimTEST' "
+                "Name='Stop1' New state='Rejected' Instrument='NQ MAR27' Action='Buy to cover' "
+                "Limit price=0 Stop price=27552.75 Quantity=1 Type='Stop Market' Time in force=GTC "
+                "Oco='0712d52b559c45918f2c0665aa8a966f' Filled=0 Fill price=0 Error='Order rejected' "
+                "Native error='Buy stop or buy stop limit orders can't be placed below the market.'")
+    TGT_REJ = ("2026-12-17 12:05:08:302|1|32|Order='b0a50eabee5b49ed9d1c98f51219983f/SimTEST' "
+               "Name='Target1' New state='Rejected' Instrument='NQ MAR27' Action='Buy to cover' "
+               "Limit price=26915.25 Stop price=0 Quantity=1 Type='Limit' Time in force=GTC "
+               "Oco='0712d52b559c45918f2c0665aa8a966f' Filled=0 Fill price=0 Error='Unable to submit order' "
+               "Native error='Order 'b0a50eabee5b49ed9d1c98f51219983f' can't be submitted: The OCO ID "
+               "‘0712d52b559c45918f2c0665aa8a966f’ cannot be reused. Please use a new OCO ID.'")
+    COOLDOWN_WORKING = ("2026-12-17 12:05:06:509|1|32|Order='7c19dcb987ab46cd91d82c1c2decea81/SimTEST' "
+                        "Name='Entry' New state='Working' Instrument='NQ MAR27' Action='Buy' Limit price=0 "
+                        "Stop price=0 Quantity=1 Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 "
+                        "Error='No error' Native error=''")
+    MZB = "ent:nq_macro_zone_b:Nasdaq:2026-12-17T12:05:00-05:00~SimTEST"
+
+    def _arm(self, tmp_output_dir):
+        st.active_account = "SimWhop"
+        st.follower_accounts = ["SimTEST", "Sim101"]
+        st.output_directory = str(tmp_output_dir)
+        st._nt_orders.clear(); st._nt_positions.clear(); st._uncovered_since.clear()
+        st._closes_dispatched.clear(); st._nt_position_seen.clear(); st._nt_flat_seen.clear()
+        st._bracket_guard_seen.clear()
+        return st._nt_log_stamp(self.STOP_REJ) + 0.7         # the guard read it 0.7 s later
+
+    def _closes(self, tmp_output_dir):
+        return sorted(p.read_text() for p in tmp_output_dir.glob("oifclose_*.txt"))
+
+    # ---- the rejected stop -------------------------------------------------
+    def test_a_rejected_stop_while_its_strategys_close_is_working_gets_no_second_close(
+            self, tmp_output_dir, caplog):
+        now = self._arm(tmp_output_dir)
+        st._closes_dispatched[("SimTEST", "NQ")] = (now - 6.0, 0, -1, (self.MZB,))   # the reset's CLOSESTRATEGY
+        with caplog.at_level(logging.WARNING):
+            assert st._bracket_guard_event(self.STOP_REJ, now=now) == "hold"
+            assert st._bracket_guard_event(self.TGT_REJ, now=now + 0.2) is None    # same dead OCO group
+        assert self._closes(tmp_output_dir) == []
+        assert "action=hold — a close is already working on it" in caplog.text
+        assert "no second close" in st._alert_text
+
+    def test_nor_while_another_strategys_entry_is_landing_on_that_market(self, tmp_output_dir):
+        now = self._arm(tmp_output_dir)
+        st._nt_tail_seen = now
+        assert st._bracket_guard_event(self.COOLDOWN_WORKING, now=now) is None
+        assert st._nt_entry_in_flight("SimTEST", "NQ 03-27", now) is True
+        assert st._bracket_guard_event(self.STOP_REJ, now=now) == "hold"
+        assert self._closes(tmp_output_dir) == []
+
+    def test_nor_while_ninjatraders_log_shows_a_close_working(self, tmp_output_dir):
+        now = self._arm(tmp_output_dir)
+        st._nt_tail_seen = time.time()
+        st._bracket_guard_event(
+            "2026-12-17 12:05:08:684|1|32|Order='07e8cc60be604afe9092c76beca14381/SimTEST' Name='Close' "
+            "New state='Working' Instrument='NQ MAR27' Action='Buy to cover' Limit price=0 Stop price=0 "
+            "Quantity=1 Type='Market' Time in force=GTC Oco='' Filled=0 Fill price=0 Error='No error' "
+            "Native error=''", now=now)
+        assert st._bracket_guard_event(self.STOP_REJ, now=now) == "hold"
+        assert self._closes(tmp_output_dir) == []
+
+    def test_with_nothing_in_transit_the_rejected_stop_still_closes_at_once(self, tmp_output_dir):
+        now = self._arm(tmp_output_dir)
+        assert st._bracket_guard_event(self.STOP_REJ, now=now) == "close"
+        assert self._closes(tmp_output_dir)[0].startswith("CLOSEPOSITION;SimTEST;NQ 03-27;")
+
+    def test_held_off_the_naked_watch_still_closes_it_if_it_stays_unprotected(self, tmp_output_dir):
+        now = self._arm(tmp_output_dir)
+        st._closes_dispatched[("SimTEST", "NQ")] = (now - 6.0, 0, -1, (self.MZB,))
+        assert st._bracket_guard_event(self.STOP_REJ, now=now) == "hold"
+        st._closes_dispatched.clear()                        # the close never landed
+        st._ledger_note_entry("SimTEST", "NQ 03-27", "SELL", 1, ("macro_zone_b", "NQ-MacroZoneB"), self.MZB)
+        st._nt_positions[("SimTEST", "NQ")] = (-1, now, "NQ MAR27")
+        assert st._naked_watch(now + 1) == []
+        assert st._naked_watch(now + 1 + st.BRACKET_ATTACH_S) == ["close"]
+        assert self._closes(tmp_output_dir)[0].startswith("CLOSEPOSITION;SimTEST;NQ 03-27;")
+
+    # ---- the reset waits for NinjaTrader to read its close ------------------
+    def _reset(self, monkeypatch, watch, side=0, log=True):
+        st.active_account = "Sim101"
+        st._closes_dispatched.clear(); st._nt_orders.clear()
+        monkeypatch.setattr(st, "_snap_latest_ok", None)
+        monkeypatch.setattr(st, "_nt_entry_in_flight", lambda *a, **k: False)
+        monkeypatch.setattr(st, "_reset_watch", watch)
+        if log:
+            monkeypatch.setattr(st, "_nt_tail_alive", lambda *a, **k: True)
+        st._ledger_note_entry("Sim101", "NQ 03-27", "SELL", 1, ("macro_zone_b", "NQ-MacroZoneB"), "sid-a")
+
+    def test_a_flat_book_is_not_flat_until_ninjatrader_has_read_the_close(
+            self, monkeypatch, tmp_output_dir):
+        looks = []
+
+        async def watch(*a, **k):
+            looks.append(time.time())
+            if len(looks) == 3:
+                st._nt_close_reads["sid-a"] = time.time()         # NT gets to the file
+            return True, [], True                               # the book shows flat all along
+        self._reset(monkeypatch, watch)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27")) is True
+        read = st._nt_close_reads["sid-a"]
+        assert len(looks) == 4 and looks[-1] >= read           # the flat that counted came after the read
+
+    def test_unknown_strategy_is_a_read_close_too(self, monkeypatch, tmp_output_dir):
+        looks = []
+
+        async def watch(*a, **k):
+            looks.append(1)
+            if len(looks) == 1:
+                st._nt_unknown_sids["sid-a"] = time.time()    # NT: "unknown strategy"
+            return True, [], True
+        self._reset(monkeypatch, watch)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27")) is True
+        assert len(looks) == 2
+
+    def test_with_the_log_out_of_view_flat_is_flat_as_before(self, monkeypatch, tmp_output_dir):
+        self._reset(monkeypatch, _acoro_returning((True, [], True)), log=False)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27")) is True
+
+    def test_a_ninjatrader_that_never_reads_the_close_does_not_hold_the_entry_forever(
+            self, monkeypatch, tmp_output_dir, caplog):
+        monkeypatch.setattr(st, "RESET_NT_READ_S", 0.6)
+        self._reset(monkeypatch, _acoro_returning((True, [], True)))
+        t0 = time.time()
+        with caplog.at_level(logging.INFO), patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27")) is True
+        assert 0.5 <= time.time() - t0 < 3
+        assert "has not read the close yet — waiting" in caplog.text
+        assert "has not read the close after 1s; the book shows flat, going on" in caplog.text
+
+    # ---- an entry overtaken while its reset waited --------------------------
+    def test_an_entry_overtaken_by_a_newer_opposite_entry_is_dropped(
+            self, monkeypatch, tmp_output_dir, caplog):
+        looks = []
+
+        async def watch(*a, **k):
+            looks.append(1)
+            if len(looks) == 1:      # NQ-Cooldown's sell is written while the buy waits
+                st._ledger_note_entry("Sim101", "NQ 03-27", "SELL", 1,
+                                      ("nq_cooldown", "NQ-Cooldown"), "sid-c")
+            return False, [{"account": "Sim101", "instrument": "NQ MAR27", "qty": -1}], True
+        self._reset(monkeypatch, watch, log=False)
+        with caplog.at_level(logging.INFO), patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27", side=1)) is None
+        bodies = [f.read_text() for f in sorted(tmp_output_dir.glob("oif*.txt"))]
+        assert bodies == ["CLOSESTRATEGY;Sim101;;;;;;;;;;;sid-a"]   # no plain close onto NQ-Cooldown
+        assert "overtaken: nq-cooldown went SELL" in caplog.text
+
+    def test_what_is_left_on_the_entrys_own_side_from_newer_entries_lets_it_go(
+            self, monkeypatch, tmp_output_dir):
+        looks = []
+
+        async def watch(*a, **k):
+            looks.append(1)
+            if len(looks) == 1:
+                st._ledger_note_entry("Sim101", "NQ 03-27", "BUY", 1, ("x", "NQ-Other"), "sid-x")
+            return False, [{"account": "Sim101", "instrument": "NQ MAR27", "qty": 1}], True
+        self._reset(monkeypatch, watch, log=False)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27", side=1)) is True
+
+    def test_a_close_that_over_covered_is_not_taken_for_a_newer_entry(self, monkeypatch, tmp_output_dir):
+        monkeypatch.setattr(st, "RESET_CLOSE_BUDGET_S", 0.4)
+        monkeypatch.setattr(st, "RESET_ESCALATE_S", 60.0)
+
+        async def watch(*a, **k):
+            await asyncio.sleep(0.05)
+            return False, [{"account": "Sim101", "instrument": "NQ MAR27", "qty": 1}], True   # nobody's long
+        self._reset(monkeypatch, watch, log=False)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27", side=1)) is False
+
+    def test_still_open_with_nothing_newer_is_watched_as_before(self, monkeypatch, tmp_output_dir):
+        monkeypatch.setattr(st, "RESET_CLOSE_BUDGET_S", 0.4)
+        monkeypatch.setattr(st, "RESET_ESCALATE_S", 60.0)
+
+        async def watch(*a, **k):
+            await asyncio.sleep(0.05)
+            return False, [{"account": "Sim101", "instrument": "NQ MAR27", "qty": -1}], True
+        self._reset(monkeypatch, watch, log=False)
+        with patch.object(st, "output_directory", str(tmp_output_dir)):
+            assert asyncio.run(st._reset_close_standing("Sim101", "NQ 03-27", side=1)) is False
+
+    def test_the_overtaken_leg_writes_no_entry_and_says_why(
+            self, ms_on, live_book, monkeypatch, tmp_output_dir, caplog):
+        st.active_account = "Sim101"
+        st._closes_dispatched.clear(); st._nt_orders.clear()
+        monkeypatch.setattr(st, "_snap_latest_ok", None)
+        monkeypatch.setattr(st, "_flip_mode", lambda *a, **k: ("sequence", "test", 0))
+        monkeypatch.setattr(st, "query_nt_positions", lambda *a, **k: {})
+        monkeypatch.setattr(st, "_nt_entry_in_flight", lambda *a, **k: False)
+        st._bridge_book = _book(("Sim101", 50_000.0, [("NQ MAR27", -1)]))
+        st._ledger_note_entry("Sim101", "NQ 03-27", "SELL", 1, ("adx_fade", "NQ-ChopFade"), "sid-a")
+        looks = []
+
+        async def watch(*a, **k):
+            looks.append(1)
+            if len(looks) == 1:
+                st._ledger_note_entry("Sim101", "NQ 03-27", "SELL", 1, ("nq_cooldown", "NQ-Cooldown"), "sid-c")
+            return False, [{"account": "Sim101", "instrument": "NQ MAR27", "qty": -1}], True
+        monkeypatch.setattr(st, "_reset_watch", watch)
+        st.account_profiles["Sim101"] = {"default": {"reset_verify": "on"}}
+        buy = "PLACE;Sim101;NQ 03-27;BUY;1;MARKET;;;DAY;;;NQ-MacroZoneB;sid-b"
+        try:
+            with caplog.at_level(logging.INFO), patch.object(st, "output_directory", str(tmp_output_dir)):
+                plans, _ = st.plan_signal_legs(buy, envelope=ENTRY_ENV)
+                assert plans[0]["reset_first"] is True
+                _run_plans(plans)
+        finally:
+            st.account_profiles.pop("Sim101", None)
+        bodies = [f.read_text() for f in sorted(tmp_output_dir.glob("oif*.txt"))]
+        assert not any(b.startswith("PLACE;Sim101") for b in bodies)
+        assert not any(b.startswith("CLOSEPOSITION") for b in bodies)
+        assert "LEG SUPERSEDED  account=Sim101  NQ-MacroZoneB BUY" in caplog.text
+        assert "not placed" in st._alert_text and "_reset_not_placed" not in caplog.text
+        assert "never confirmed flat" not in caplog.text
