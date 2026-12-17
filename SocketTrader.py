@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "1.0.6rc1"
+__version__ = "1.0.6rc2"
 
 # `SocketTrader.exe --version` / `python SocketTrader.py --version`: answered
 # before any import so installers and build checks get it in milliseconds.
@@ -3858,6 +3858,7 @@ RESET_ESCALATE_S = 20.0       # a position still showing this long after a
                               # CLOSESTRATEGY, with no close working per NT's
                               # log, gets the plain close (closes filled 7–11 s
                               # after the command on the slowest day logged)
+RESET_NT_READ_S = 15.0        # a reset's flat book counts once NT has read the close, or after this
 RESET_CLOSE_BUDGET_S = 60.0   # proof budget per reset; past it the entry is
                               # NOT placed, loudly (_reset_not_placed)
 RESET_VERIFY_KEY = "reset_verify"   # config: "on" (default) | "off" — the global
@@ -3882,6 +3883,7 @@ def _reset_verify_on(rule: dict) -> bool:
         return rv == "on"
     return _reset_verify_policy() == "on"
 _strategy_ledger: dict[tuple[str, str], list[dict]] = {}  # (account, ROOT) -> rows
+_ledger_seq = 0     # every row's write order: clocks tick every 15.6 ms on Windows, writes do not wait for them
 _ledger_lock = threading.Lock()   # entry writes run on the loop, flattens in threads
 
 
@@ -3919,7 +3921,11 @@ def _ledger_note_entry(account: str, instrument: str, action: str, qty,
            "ts": time.monotonic()}
     if reset:
         _expiry_forget(account, None, instrument, keep_sid=sid or "")   # the flip closed what stood there
+    _sync_note_leg(account, instrument, action, sid, (ident[1] or ident[0] or "").strip())
+    global _ledger_seq
     with _ledger_lock:
+        _ledger_seq += 1
+        row["seq"] = _ledger_seq
         rows = [] if reset else _ledger_fresh_rows(key)
         rows.append(row)
         _strategy_ledger[key] = rows[-_MAX_LEDGER_ENTRIES:]
@@ -4016,6 +4022,7 @@ def _note_close_dispatched(account: str, root: str | None, shown: int | None = N
     strategy's lot for a scoped CLOSESTRATEGY), `sids` the ids it named."""
     if not account or not root:
         return
+    _sync_note_close(account, root, sids)
     _closes_dispatched[(account, root.upper())] = (time.time(), shown, targeted, tuple(sids))
     if len(_closes_dispatched) > 512:
         _closes_dispatched.pop(min(_closes_dispatched, key=lambda k: _closes_dispatched[k][0]), None)
@@ -5424,13 +5431,50 @@ def _reset_not_placed(account: str, instrument: str, what: str = "RESET"):
         + Style.RESET_ALL, sticky=True)
 
 
+def _plan_side(plan: dict) -> int:
+    """+1 for a BUY entry, -1 for a SELL, 0 when the plan says neither."""
+    act = (plan.get("action") or "").strip().upper()
+    return 1 if act == "BUY" else -1 if act == "SELL" else 0
+
+
+def _reset_superseded(plan: dict, what: str = "LEG"):
+    """An entry overtaken while its reset waited: a newer signal took this
+    market the other way. Not an error — said once, plainly."""
+    account, instrument = plan["account"], plan["instrument"]
+    parts = (plan.get("signal") or "").split(";")
+    name = (parts[11].strip() if len(parts) > 11 else "") or "the entry"
+    logger.info(f"{what} SUPERSEDED  account={account}  {name} {plan.get('action', '')} on "
+                f"{instrument} not placed — a newer signal took this market the other way "
+                "while it waited")
+    _dash_set_alert(
+        Fore.YELLOW + f"  ⚠  {account}: {name} {plan.get('action', '')} {instrument} not placed — "
+        "a newer signal took this market the other way while it waited for the reset"
+        + Style.RESET_ALL)
+    if plan.get("rr_pick"):
+        _rr_return(account)
+
+
 async def _reset_close_standing(account: str, instrument: str,
-                                close_twin: bool = True) -> bool:
+                                close_twin: bool = True, side: int = 0) -> bool | None:
     """Close what (account, root) holds before an opposite-direction entry
     and wait for NinjaTrader to PROVE it flat: one close command, then the
     watch, then — the caller's job — the entry, the moment flat shows.
     Returns True once flat is proven, False when RESET_CLOSE_BUDGET_S ran
     out without proof — and then the caller places NOTHING (_reset_not_placed).
+    None when the entry waiting on this reset (`side`: +1 buy, -1 sell) was
+    overtaken: a NEWER entry went the other way on this root while it
+    waited, so the account now follows that signal and this one is dropped
+    (Sim101 2026-12-17 12:05: NQ-MacroZoneB's buy waited on its reset while
+    NQ-Cooldown's sell filled; 26 s later the reset closed NQ-Cooldown for
+    -$354 and the buy went in at the top of the move). What is left on the
+    entry's own side once the other side is gone is no obstacle: flat
+    enough.
+
+    With NinjaTrader's log in view, a flat book proves nothing until NT has
+    READ the CLOSESTRATEGY (_nt_close_read_at): the entry it closes may not
+    even have been submitted yet (SimTEST, same minute: flat at :02, the
+    entry filled at :04.3, NT read the close at :05.1 — the opposite entry
+    went in behind it and netted the account).
     A close already in flight on the root (this process wrote one within
     RESET_CLOSE_PENDING_S, or NinjaTrader's log shows a Close working) is
     waited for instead of being joined by another.
@@ -5468,15 +5512,51 @@ async def _reset_close_standing(account: str, instrument: str,
     else:
         sids, written = _reset_write_close(account, instrument, close_twin)
         pending = False
+    seq_mark = _ledger_seq                 # entries written from here on are newer than this reset
     escalated = not sids and not pending   # a plain close already went out: last resort used
+    unread_said = False
     while True:
+        # Whether NinjaTrader had read the close BEFORE this look began — an
+        # order, not a clock comparison: a flat read only counts when it was
+        # taken after NT acted on the close.
+        read_before = _nt_close_read_at(sids, written) is not None if sids else True
         gone, remaining, confirmed = await _reset_watch(account, instrument, close_twin)
         if gone and _nt_entry_in_flight(account, instrument):
             # Flat on the book, but NinjaTrader still has an entry working
             # on this root; it can fill after the cancel (2026-10-14 06:23).
             gone = False
+        if gone and not read_before and _nt_tail_alive():
+            if _nt_close_read_at(sids, written) is not None:
+                continue          # NT read the close during that look: look again
+            if time.time() - written < RESET_NT_READ_S:
+                if not unread_said:
+                    unread_said = True
+                    logger.info(f"RESET  account={account}  {instrument} shows flat, but "
+                                "NinjaTrader has not read the close yet — waiting for it")
+                await asyncio.sleep(0.25)
+                continue
+            logger.warning(f"RESET  account={account}  {instrument} — NinjaTrader has not read "
+                           f"the close after {RESET_NT_READ_S:.0f}s; the book shows flat, going on")
         if gone:
             return True
+        if side and confirmed and remaining:
+            held = sum(int(p.get("qty") or 0) for p in remaining)
+            later = [r for r in _ledger_entries(account, instrument) if r.get("seq", 0) > seq_mark]
+            same = sum(r["qty"] for r in later if r["side"] == side)
+            if held and (held > 0) == (side > 0) and abs(held) <= same:
+                # Entries written since, on this entry's side, account for
+                # all of it: the other side is gone. Anything they do NOT
+                # explain (a close that over-covered) is still watched.
+                logger.info(f"RESET  account={account}  {instrument} — the other side is gone; "
+                            f"what is left ({held:+d}) is newer entries on this side")
+                return True
+            newer = [r for r in later if r["side"] != side]
+            if held and (held > 0) != (side > 0) and newer:
+                by = newer[-1].get("name") or newer[-1].get("slug") or "a newer entry"
+                logger.warning(f"RESET  account={account}  {instrument} — overtaken: {by} went "
+                               f"{'SELL' if side > 0 else 'BUY'} on this market after this entry's "
+                               "reset began; the account follows the newer signal, this entry is dropped")
+                return None
         elapsed = time.time() - written
         if elapsed >= RESET_CLOSE_BUDGET_S:
             return False
@@ -5851,7 +5931,11 @@ async def _run_deferred_leg(plan: dict, sig_id: str | None = None):
             elif _reset_verify_on(rule):
                 logger.info(f"RESET  account={account}  {plan['instrument']} takes the "
                             f"sequenced close  ({why})")
-                flat = await _reset_close_standing(account, plan["instrument"])
+                flat = await _reset_close_standing(account, plan["instrument"],
+                                                   side=_plan_side(plan))
+                if flat is None:
+                    _reset_superseded(plan)
+                    return
                 if not flat:
                     _reset_not_placed(account, plan["instrument"])
                     if plan.get("rr_pick"):
@@ -5981,7 +6065,12 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                 else:
                     logger.info(f"RESET  account={account}  {plan['instrument']} no longer "
                                 f"flips as one command ({why}) — sequenced close instead")
-                    if not await _reset_close_standing(account, plan["instrument"]):
+                    flat = await _reset_close_standing(account, plan["instrument"],
+                                                       side=_plan_side(plan))
+                    if flat is None:
+                        _reset_superseded(plan)
+                        break
+                    if not flat:
                         _reset_not_placed(account, plan["instrument"])
                         break
         path = write_signal_to_file(sig)
@@ -11988,6 +12077,7 @@ _NT_BRACKET_FILL_RE = re.compile(
 _NT_UNKNOWN_SID_RE = re.compile(
     r"\|3\|1\|OIF, 'CLOSESTRATEGY;[^']*;(?P<sid>[^;']+)' unknown strategy")
 _nt_unknown_sids: dict[str, float] = {}   # strategy id -> NT's stamp on that answer
+_nt_close_reads: dict[str, float] = {}    # strategy id -> when NT's log shows it READ our CLOSESTRATEGY
 # NinjaTrader's own word that it could not close a position: an error-level
 # (|0|) position-category (|64|) line. 2026-11-03 23:35:17 "Close operation
 # failed. Operation timed out. Manually close your position" — NT's order
@@ -12122,6 +12212,23 @@ def _nt_stop_qty(account: str, instrument: str, side: int = 0) -> int:
             continue
         total += qty
     return total
+
+
+def _nt_close_read_at(sids: list[str], since: float) -> float | None:
+    """When NinjaTrader's log shows it had READ the CLOSESTRATEGY for every
+    one of these ids written at `since` — processed it, or answered "unknown
+    strategy" — or None while any is still unread. NinjaTrader works its
+    incoming folder in order and can fall seconds behind it (2026-12-17
+    12:05: files written at :02 were read at :05.1 and :05.5); until it has
+    read the close, a flat book says nothing about the entry the close is for."""
+    cutoff = since - 2.0      # NT stamps with its own clock; a hair early still counts
+    stamps = []
+    for sid in sids:
+        t = max(_nt_close_reads.get(sid, 0.0), _nt_unknown_sids.get(sid, 0.0))
+        if t < cutoff:
+            return None
+        stamps.append(t)
+    return max(stamps) if stamps else None
 
 
 def _nt_reported_unknown(sids: list[str], since: float) -> bool:
@@ -12272,6 +12379,46 @@ def _bracket_guard_act(acct: str, instrument: str, key: str, reason: str,
     return "alert"
 
 
+def _bracket_guard_in_transit(acct: str, instrument: str, now: float) -> str:
+    """Why a close must NOT be written on (account, root) right now, or "".
+    The naked watch's own test: a close this process wrote that nothing has
+    proven done, a Close NinjaTrader's log shows working, or an Entry still
+    in flight there. A CLOSEPOSITION read by NinjaTrader inside that window
+    closes the position it SHOWS — before the working close or the landing
+    entry has filled — and the second close opens the other side, naked
+    (SimTEST 2026-12-17 12:05:08: the ATM stop on NQ-MacroZoneB's short was
+    rejected while that strategy's CLOSESTRATEGY and NQ-Cooldown's opposite
+    entry were both working; the guard's CLOSEPOSITION bought a contract
+    more, cancelled NQ-Cooldown's stop, and a long 1 stood unprotected for
+    16 s until the naked watch closed it)."""
+    if _close_pending(acct, instrument, now):
+        return "a close is already working on it"
+    if _nt_close_in_flight(acct, instrument, now - RESET_CLOSE_PENDING_S):
+        return "NinjaTrader shows a Close order working on it"
+    if _nt_entry_in_flight(acct, instrument, now):
+        return "another entry is landing on it"
+    return ""
+
+
+def _bracket_guard_hold(acct: str, instrument: str, key: str, why: str,
+                        moving: str, now: float) -> str | None:
+    """A rejected stop on a position that is already on its way out (or
+    about to be netted): say so once, write nothing. The naked watch stays
+    on it — if the position is still there without a stop once nothing is
+    moving, BRACKET_ATTACH_S later, it closes it."""
+    if key in _bracket_guard_seen:
+        return None
+    _bracket_guard_seen[key] = now
+    _dash_set_alert(
+        Fore.YELLOW +
+        f"  ⚠  {acct} {instrument}: NinjaTrader rejected the ATM stop ({why}) — {moving}; "
+        f"no second close (closed if it is still open with no stop {BRACKET_ATTACH_S:.0f}s "
+        "after that settles)" + Style.RESET_ALL)
+    logger.warning(f"BRACKET GUARD  account={acct}  {instrument}  NinjaTrader REJECTED the ATM stop "
+                   f"({why})  action=hold — {moving}; no second close, the naked watch stays on it")
+    return "hold"
+
+
 def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
     """Act on one NT log line: a rejected ATM bracket order, or a bracket
     fill that OPENED a position.
@@ -12292,6 +12439,9 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         return None
     cs = _NT_CLOSESTRATEGY_RE.search(line)
     if cs:
+        _nt_close_reads[cs["sid"]] = _nt_log_stamp_ms(line) or now
+        if len(_nt_close_reads) > 256:
+            _nt_close_reads.pop(min(_nt_close_reads, key=_nt_close_reads.get), None)
         _fills_note_close_ask(cs["acct"], cs["sid"], _nt_log_stamp_ms(line) or now)
         return None
     cf = _NT_CLOSE_FAILED_RE.search(line)
@@ -12358,6 +12508,10 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
         err = _NT_NATIVE_ERR_RE.search(line)
         why = (err.group(1) if err else "rejected").rstrip(".")
         is_stop = _nt_is_stop_name(m["name"])
+        if is_stop and policy == "close":
+            moving = _bracket_guard_in_transit(m["acct"], instrument, now)
+            if moving:
+                return _bracket_guard_hold(m["acct"], instrument, key, why, moving, now)
         return _bracket_guard_act(
             m["acct"], instrument, key, now=now,
             reason=f"NinjaTrader REJECTED the ATM {'stop' if is_stop else 'target'} ({why})",
@@ -15290,39 +15444,246 @@ def _position_shape(positions: list[dict]) -> set[tuple[str, int]]:
     return shape
 
 
-def _annotate_sync(rows: list[dict]):
-    """Mark each copy-trade account in/out of sync with the leader.
+# ---------- Copy sync ----------
+# "In sync" used to mean: holds the same markets, on the same sides, as the
+# leader. That is a single-strategy copy trade. With per-account rules an
+# account is MEANT to differ — it has no rule for a strategy, or its
+# entries are off for it, or it trades it inverted, or it takes a strategy
+# the leader does not — and each of those put up a red OUT OF SYNC banner
+# saying a copy leg was rejected when nothing had gone wrong.
+#
+# An account is judged against what SocketTrader sent IT:
+#   * missing — an entry was written to this account for a signal the
+#     leader still holds, SYNC_ENTRY_GRACE_S ago or more, and it never got
+#     in: no execution for it in NinjaTrader's log, never seen held, and no
+#     entry still working there. A rejected or lost copy leg. A signal this
+#     account was not sent (its rules, its gates) expects nothing of it.
+#   * holds — a market/side the account holds that none of its own live
+#     entries explains: a close written SYNC_CLOSE_GRACE_S ago or more that
+#     has not gone through, or a position SocketTrader never placed
+#     (compared with the leader as before — a hand copy of the leader still
+#     reads in sync).
+# Without NinjaTrader's log in view, "never got in" rests on the snapshots
+# alone, and an entry its bracket took out between two of them was never
+# seen held. A move in the account's RealizedPnL within the grace of the
+# entry is taken as that entry having filled and closed, not as a refusal.
+SYNC_ENTRY_GRACE_S = 20.0      # an entry this young may still be filling
+SYNC_CLOSE_GRACE_S = 20.0      # a close this young may still be working
+SYNC_LEG_TTL_S = 18 * 3600.0   # one session
+_SYNC_MAX_SIGNALS = 2048
+_sync_legs: "OrderedDict[str, dict[str, dict]]" = OrderedDict()   # signal id -> account -> its leg
+_sync_closed: dict[tuple[str, str], float] = {}                   # (account, market) -> last whole-market close written
+_sync_flat_seen: dict[tuple[str, str], float] = {}                # (account, market) -> last seen not holding it
+_sync_realized: dict[str, float] = {}                              # account -> RealizedPnL at the last look
+_sync_lock = threading.RLock()
 
-    Out-of-sync is the failure mode copy trading actually suffers: a
-    follower's entry was rejected, or its exit did not land, so it now
-    holds something the leader does not (or misses something the leader
-    has). Every copier surfaces failures somehow, but none of them show
-    the one number a copy trader wants at a glance — how many accounts
-    currently match. Round-robin accounts are exempt: holding different
-    positions is the entire point of a rotation.
-    """
+
+def _sync_signal_id(sid: str) -> str:
+    """The publisher's id behind a written strategy id: a follower's carries
+    `~account`, a tranche's `~T2` — the signal is what precedes the first ~."""
+    return (sid or "").split("~", 1)[0].strip()
+
+
+def _sync_prune(now: float) -> None:
+    """Drop signals whose last leg was written more than a session ago
+    (they are kept newest-last), so the per-poll walk stays one session long."""
+    with _sync_lock:
+        while _sync_legs:
+            base, legs = next(iter(_sync_legs.items()))
+            if legs and now - max(l["ts"] for l in legs.values()) <= SYNC_LEG_TTL_S:
+                break
+            _sync_legs.popitem(last=False)
+
+
+def _sync_note_leg(account: str, instrument: str, action: str, sid: str, label: str = "") -> None:
+    """An entry file was written to this account: it is now expected to hold
+    that market on that side until the entry's own exit, or a close."""
+    if not account or not instrument:
+        return
+    now = time.time()
+    base = _sync_signal_id(sid) or f"manual:{account}:{now:.6f}"
+    with _sync_lock:
+        legs = _sync_legs.get(base)
+        if legs is None:
+            legs = _sync_legs[base] = {}
+        _sync_legs.move_to_end(base)
+        legs[account] = {"sid": sid or "", "root": _alias_root(instrument).upper(),
+                         "market": _underlying_root(instrument),
+                         "side": 1 if (action or "").strip().upper() == "BUY" else -1,
+                         "ts": now, "label": (label or "").strip(),
+                         "landed": False, "over": False, "closed": 0.0,
+                         "realized": _sync_realized.get(account)}
+        while len(_sync_legs) > _SYNC_MAX_SIGNALS:
+            _sync_legs.popitem(last=False)
+        _sync_prune(now)
+
+
+def _sync_note_close(account: str, root: str, sids=()) -> None:
+    """A close was written to this account: by id for those entries, else
+    the whole market."""
+    if not account or not root:
+        return
+    now = time.time()
+    with _sync_lock:
+        if sids:
+            want = {_sync_signal_id(s) for s in sids if s}
+            for base in want:
+                leg = (_sync_legs.get(base) or {}).get(account)
+                if leg is not None:
+                    leg["closed"] = now
+        else:
+            _sync_closed[(account, _underlying_root(root))] = now
+
+
+def _sync_mark(account: str, sid: str, landed: bool = False, over: bool = False) -> None:
+    """NinjaTrader's log says so: this entry filled (`landed`), or its own
+    stop, target or close took it out whole (`over`)."""
+    base = _sync_signal_id(sid)
+    if not base:
+        return
+    with _sync_lock:
+        leg = (_sync_legs.get(base) or {}).get(account)
+        if leg is None:
+            return
+        if landed:
+            leg["landed"] = True
+        if over:
+            leg["landed"] = leg["over"] = True
+
+
+def _sync_observe(account: str, held: set[tuple[str, int]], now: float,
+                  realized: float | None = None) -> None:
+    """What the book shows now: an entry whose market and side are held has
+    got in; one that got in and is no longer held is over (its bracket took
+    it out); a market not held is noted flat. With no log in view, money
+    booked within the grace of an entry never seen held is that entry's."""
+    held_markets = {m for m, _s in held}
+    realized = round(float(realized), 2) if isinstance(realized, (int, float)) else None
+    booked = realized is not None and not _fills_active(now)
+    with _sync_lock:
+        for legs in _sync_legs.values():
+            leg = legs.get(account)
+            if leg is None or leg["over"] or leg["ts"] > now:
+                continue
+            if (leg["market"], leg["side"]) in held:
+                leg["landed"] = True
+            elif leg["landed"]:
+                leg["over"] = True
+            elif (booked and leg.get("realized") is not None
+                  and now - leg["ts"] <= SYNC_ENTRY_GRACE_S
+                  and abs(realized - leg["realized"]) >= 0.005):
+                leg["landed"] = leg["over"] = True
+        if realized is not None:
+            _sync_realized[account] = realized
+        for (acct, market) in list(_sync_closed) + [(account, l["market"]) for legs in _sync_legs.values()
+                                                    for a, l in legs.items() if a == account]:
+            if acct == account and market not in held_markets:
+                _sync_flat_seen[(account, market)] = now
+
+
+def _sync_open_signals(account: str) -> set[str]:
+    """Signals this account still holds: its open lots that carry the id of
+    the entry that opened them, and its live ledger rows."""
+    out: set[str] = set()
+    for (acct, _root), lots in list(_fills_lots.items()):
+        if acct == account:
+            out.update(_sync_signal_id(l.get("sid") or "") for l in lots if int(l.get("qty") or 0))
+    with _ledger_lock:
+        for key in list(_strategy_ledger):
+            if key[0] == account:
+                out.update(_sync_signal_id(r.get("sid") or "") for r in _ledger_fresh_rows(key))
+    out.discard("")
+    return out
+
+
+def _sync_lots_explain(account: str, market: str, side: int) -> bool:
+    """Lots this account holds on that market and side that an entry of
+    SocketTrader's opened (they carry its id or a strategy name): what a
+    position carried over a restart looks like, before any leg is known."""
+    for (acct, root), lots in list(_fills_lots.items()):
+        if acct != account or _underlying_root(root) != market:
+            continue
+        for l in lots:
+            q = int(l.get("qty") or 0)
+            label = (l.get("strategy") or "").strip()
+            if q and (1 if q > 0 else -1) == side and (
+                    l.get("sid") or (label and label != ORPHAN_BRACKET_LABEL and label != ORPHAN_CLOSE_LABEL
+                                     and "(leftover" not in label)):
+                return True
+    return False
+
+
+def _sync_age(seconds: float) -> str:
+    s = int(max(0.0, seconds))
+    return f"{s}s" if s < 120 else f"{s // 60}m"
+
+
+def _sync_problems(account: str, held: set[tuple[str, int]], leader: str,
+                   leader_held: set[tuple[str, int]], now: float) -> list[str]:
+    """Why this account does not hold what SocketTrader sent it; [] when it does."""
+    word = lambda side: "long" if side > 0 else "short"
+    with _sync_lock:
+        mine = [(base, dict(legs[account])) for base, legs in _sync_legs.items()
+                if account in legs and now - legs[account]["ts"] <= SYNC_LEG_TTL_S]
+        closed = {m: t for (a, m), t in _sync_closed.items() if a == account}
+        flat_seen = {m: t for (a, m), t in _sync_flat_seen.items() if a == account}
+    problems: list[str] = []
+    # 1. A copy leg that never got in, for a signal the leader still holds.
+    open_on_leader = _sync_open_signals(leader) if leader and leader != account else set()
+    for base, leg in mine:
+        if base not in open_on_leader or leg["landed"] or leg["over"] or leg["closed"]:
+            continue
+        if leg["ts"] <= closed.get(leg["market"], 0.0) or (leg["market"], leg["side"]) in held:
+            continue
+        age = now - leg["ts"]
+        if age < SYNC_ENTRY_GRACE_S or _nt_entry_in_flight(account, leg["root"]):
+            continue
+        problems.append(f"{leg['label'] or 'entry'} {word(leg['side'])} {leg['market']} was sent "
+                        f"{_sync_age(age)} ago and never filled, while the leader still holds it")
+    # 2. A position nothing this account was sent explains.
+    for market, side in sorted(held):
+        last_full = closed.get(market, 0.0)
+        legs = [leg for _b, leg in mine if leg["market"] == market]
+        if any(l["side"] == side and l["ts"] > last_full and not l["closed"] and not l["over"] for l in legs):
+            continue
+        # The last close that should have taken this out — unless the
+        # market has been seen flat since, which proves it went through
+        # and makes what is held now a position of its own.
+        last = max([last_full] + [l["closed"] for l in legs if l["side"] == side and l["closed"]])
+        if last and flat_seen.get(market, 0.0) < last:
+            if now - last < SYNC_CLOSE_GRACE_S:
+                continue
+            problems.append(f"still holds {word(side)} {market}: the close sent "
+                            f"{_sync_age(now - last)} ago has not gone through")
+            continue
+        if not legs and _sync_lots_explain(account, market, side):
+            continue
+        if (market, side) in leader_held:
+            continue
+        problems.append(f"holds {word(side)} {market} that SocketTrader did not place")
+    return problems
+
+
+def _annotate_sync(rows: list[dict]):
+    """Mark each copy-trade account in sync or out of sync with what
+    SocketTrader sent it (see "Copy sync"). Round-robin accounts are
+    exempt: holding different positions is the point of a rotation."""
     leader_row = next((r for r in rows if r["role"] == "leader"), None)
+    leader = leader_row["name"] if leader_row else ""
     leader_shape = _position_shape(leader_row["positions"]) if leader_row else set()
+    now = time.time()
+    _sync_prune(now)
     for r in rows:
         r["sync_detail"] = ""   # always present so the UI contract is total
+        if r["role"]:
+            _sync_observe(r["name"], _position_shape(r["positions"]), now, r.get("realized"))
         if r["role"] == "leader":
             r["sync"] = "leader"
         elif r["role"] == "follower":
-            shape = _position_shape(r["positions"])
-            if shape == leader_shape:
-                r["sync"] = "in-sync"
-            else:
-                r["sync"] = "out-of-sync"
-                missing = leader_shape - shape
-                extra = shape - leader_shape
-                bits = []
-                if missing:
-                    bits.append("missing " + ", ".join(
-                        f"{'long' if d > 0 else 'short'} {s}" for s, d in sorted(missing)))
-                if extra:
-                    bits.append("holds " + ", ".join(
-                        f"{'long' if d > 0 else 'short'} {s}" for s, d in sorted(extra)))
-                r["sync_detail"] = "; ".join(bits)
+            problems = _sync_problems(r["name"], _position_shape(r["positions"]),
+                                      leader, leader_shape, now)
+            r["sync"] = "out-of-sync" if problems else "in-sync"
+            r["sync_detail"] = "; ".join(problems)
         elif r["role"] == "round-robin":
             r["sync"] = "rotation"
         else:
@@ -15376,6 +15737,8 @@ def _live_totals(rows: list[dict]) -> dict:
         "in_sync": sum(1 for r in followers if r["sync"] == "in-sync"),
         "followers": len(followers),
         "out_of_sync": [r["name"] for r in followers if r["sync"] == "out-of-sync"],
+        "out_of_sync_detail": [{"name": r["name"], "detail": r["sync_detail"]}
+                               for r in followers if r["sync"] == "out-of-sync"],
         "locked": [r["name"] for r in managed if r["stop"]],
     }
 
@@ -16297,6 +16660,55 @@ def _pnl_unseen_row(account: str, amount: float, date: str,
     return True
 
 
+REALIZED_RETURN_WINDOW_S = 3600.0   # how long a counter that dropped to zero may still come back
+_realized_dips: dict[str, dict] = {}   # account -> {amount, date, ts}: the last drop to zero, re-baselined
+
+
+def _pnl_realized_returned(name: str, acct_day: dict, prev: dict, date: str,
+                           realized: float, pr: float, shape: dict[str, int],
+                           ts: float | None) -> bool:
+    """NinjaTrader put back the counter it had dropped to zero.
+
+    2026-12-11 03:33:53, the trader reset NinjaTrader's trade history: every
+    account's RealizedPnL read $0.00 for six seconds, then its old value
+    again. The drop was re-baselined as a restart (below), and the return —
+    the whole session's realized arriving in one poll with nothing filled —
+    went through as the day's identity: a "transfer" of minus the session,
+    and the settle-up booked the same amount back as an unseen trade on
+    every account, again after every REBUILD.
+
+    Recognised by its signature: the counter jumps by exactly what it had
+    dropped by, to the cent, within REALIZED_RETURN_WINDOW_S, on the same
+    session, with the position still and no execution just read. Undoes
+    the re-baseline instead of booking it. A real fill landing on exactly
+    that amount at exactly that moment is not a thing that happens."""
+    dip = _realized_dips.get(name)
+    if not dip:
+        return False
+    now = time.time() if ts is None else ts
+    if dip["date"] != date or now - dip["ts"] > REALIZED_RETURN_WINDOW_S:
+        _realized_dips.pop(name, None)
+        return False
+    if abs((realized - pr) - dip["amount"]) >= 0.01 or shape != prev.get("shape"):
+        return False
+    if shape and (ts is None or not _fills_active(ts)):
+        return False
+    last_exec = _fills_last_exec.get(name)
+    if ts is not None and last_exec is not None and ts - last_exec <= FILLS_BOOK_GRACE_S:
+        return False           # a fill was just read: this move may be what it made
+    base = acct_day.get("start_realized")
+    if isinstance(base, (int, float)):
+        acct_day["start_realized"] = round(base + dip["amount"], 2)
+    anchor = session_realized_anchor.get(name)
+    if isinstance(anchor, (int, float)):
+        session_realized_anchor[name] = round(anchor + dip["amount"], 2)
+    _realized_dips.pop(name, None)
+    logger.info(
+        f"PNL HISTORY  {name}: NinjaTrader's RealizedPnL came back (${pr:+,.2f} to "
+        f"${realized:+,.2f}) — the re-baseline from its drop to zero is undone, nothing booked")
+    return True
+
+
 def _pnl_realized_restarted(name: str, acct_day: dict, prev: dict,
                             date: str, realized: float | None,
                             shape: dict[str, int], ts: float | None = None) -> bool:
@@ -16348,6 +16760,9 @@ def _pnl_realized_restarted(name: str, acct_day: dict, prev: dict,
         # counter that no longer exists: drop it, and the tile falls back
         # to the fresh day's baseline, which was seeded from the session's.
         session_realized_anchor.pop(name, None)
+        _realized_dips.pop(name, None)
+        return True
+    if _pnl_realized_returned(name, acct_day, prev, date, realized, pr, shape, ts):
         return True
     if abs(realized) >= BALANCE_ZERO_EPS or abs(pr) < BALANCE_ZERO_EPS:
         return False
@@ -16365,6 +16780,10 @@ def _pnl_realized_restarted(name: str, acct_day: dict, prev: dict,
     anchor = session_realized_anchor.get(name)
     if isinstance(anchor, (int, float)):
         session_realized_anchor[name] = round(realized - (pr - anchor), 2)
+    # Remembered: if the old counter comes back (a reset of NinjaTrader's
+    # trade history does exactly that), the re-baseline is undone.
+    _realized_dips[name] = {"amount": round(pr - realized, 2), "date": date,
+                            "ts": time.time() if ts is None else ts}
     logger.info(
         f"PNL HISTORY  {name}: NinjaTrader's RealizedPnL restarted "
         f"(${pr:+,.2f} to ${realized:+,.2f}) — re-baselined rather than "
@@ -17138,6 +17557,8 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
             # order happened to net is not proof its ATM is gone.)
             still = {l.get("sid") for l in lots}
             _expiry_forget(account, done_sids - still)
+            for done in done_sids - still:
+                _sync_mark(account, done, over=True)
         if pieces:
             own_pts = sum((price - p["price"]) * p["side"] * p["qty"] for p in pieces)
             rows.append(_fills_cut_row(account, root, instrument, pieces, price, oid, stamp, S,
@@ -17157,6 +17578,8 @@ def _fills_on_execution(account: str, instrument: str, price: float, qty: int,
         sid = S.oid_sid.get((account, oid)) if oid else None
         if sid and not _fills_bracket_kind(filled_by):
             lot["sid"] = sid            # the entry's own id: a CLOSESTRATEGY naming it closes this lot
+            if S.live:
+                _sync_mark(account, sid, landed=True)
         mine = [b for (a, e, _n), b in S.bracket_claims.items() if a == account and e == oid] if oid else []
         if mine:
             lot["brackets"] = mine          # a later partial fill of an Entry whose bracket is already up
@@ -19400,7 +19823,12 @@ async def _sequenced_flip(plan: dict):
     then place — the entry is not written without that proof."""
     account, instrument, qty = plan["account"], plan["instrument"], plan["qty"]
     try:
-        if not await _reset_close_standing(account, instrument, close_twin=False):
+        flat = await _reset_close_standing(account, instrument, close_twin=False,
+                                           side=_plan_side(plan))
+        if flat is None:
+            _reset_superseded(plan, "WEB REVERSE")
+            return
+        if not flat:
             _reset_not_placed(account, instrument, "WEB REVERSE")
             return
         await _write_entry_tranches(plan, [qty], None, quiet=True)
@@ -20636,11 +21064,14 @@ function renderTiles(){
       ". Prop firms treat offsetting positions across accounts as hedging and "+
       "may liquidate for it — micro and full-size count as the same underlying."));
     w.appendChild(b)});
+  /* Out of sync = an account does not hold what SocketTrader sent IT. An
+     account that was not sent a strategy (no rule for it, its entries off,
+     inverted, a gate) is meant to differ from the leader, and is not here. */
   if(T.out_of_sync&&T.out_of_sync.length){
     const b=el("div","banner");
     b.appendChild(el("b","","OUT OF SYNC: "));
-    b.appendChild(el("span",null,T.out_of_sync.join(", ")+
-      " — position does not match the leader. A copy leg was rejected or an exit did not land."));
+    const why=T.out_of_sync_detail||T.out_of_sync.map(n=>({name:n,detail:""}));
+    b.appendChild(el("span",null,why.map(x=>x.name+(x.detail?" — "+x.detail:"")).join(" · ")+"."));
     w.appendChild(b)}
   if(T.locked&&T.locked.length){
     const b=el("div","banner");
