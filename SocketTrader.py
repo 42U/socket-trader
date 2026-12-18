@@ -3806,6 +3806,12 @@ def _trade_cap_release(account: str, sid: str):
             return
 
 
+def _plan_trade_cap(plan: dict) -> str | None:
+    """_trade_cap_reason for one planned leg (its account, rule, strategy)."""
+    ident = plan.get("strat_ident") or ("", "")
+    return _trade_cap_reason(plan["account"], plan["rule"], ident[1] or ident[0])
+
+
 def trade_counts_view() -> dict[str, dict[str, int]]:
     """Every account's counts this session, for the web UI."""
     return {a: {k: len(v) for k, v in by.items() if v}
@@ -5988,6 +5994,13 @@ async def execute_plans(plans: list[dict], sig_id: str | None = None) -> list[st
             task.add_done_callback(_leg_tasks.discard)
             continue
         account = plan["account"]
+        if plan["command"] == "PLACE" and not plan.get("manual"):
+            capped = _plan_trade_cap(plan)      # a signal planned while another was being written
+            if capped:
+                logger.info(f"LEG SKIPPED  account={account}  reason={capped}  signal={plan['signal']}")
+                if plan.get("rr_pick"):
+                    _rr_return(account)
+                continue
         wrote_any = False
         for sig in plan["files"]:
             try:
@@ -6172,9 +6185,9 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
             reason = f"signal expired {_expiry_clock(plan['expiry'])}"     # a delay, an AI gate or a stagger outlived it
         if not reason and i == 0 and not manual:
             # Another entry on this strategy may have been written while
-            # this one waited on its delay, gate or reset.
-            ident = plan.get("strat_ident") or ("", "")
-            reason = _trade_cap_reason(account, rule, ident[1] or ident[0])
+            # this one waited on its delay or gate — and a capped entry
+            # must not reset the account on its way out.
+            reason = _plan_trade_cap(plan)
         if reason:
             logger.info(f"LEG ABORTED  account={account}  at tranche {i + 1}/{len(tranches)}  reason={reason}")
             break
@@ -6210,6 +6223,14 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                     if not flat:
                         _reset_not_placed(account, plan["instrument"])
                         break
+        if first and not manual:
+            # Checked again with nothing awaited between here and the count
+            # (_ledger_note_file): two legs that both waited — on NinjaTrader's
+            # position read, on a reset — cannot both pass a cap of one.
+            capped = _plan_trade_cap(plan)
+            if capped:
+                logger.info(f"LEG ABORTED  account={account}  at tranche 1/{len(tranches)}  reason={capped}")
+                break
         path = write_signal_to_file(sig)
         if not path:
             logger.error(f"LEG WRITE FAIL  account={account}  tranche={i + 1}  signal={sig}")

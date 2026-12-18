@@ -17537,6 +17537,23 @@ class TestMaxTradesPerSessionEachStrategy:
         assert ids == {"ent:a:1~SimAI"}
         assert "max trades: 1/1 this session on NQ-MacroZoneB" in caplog.text
 
+    def test_two_legs_waiting_at_once_cannot_both_pass_a_cap_of_one(self, monkeypatch):
+        """Both legs pass the early check, then both wait on NinjaTrader's
+        position read; whichever resumes second must still see the first's
+        count (CI 2026-12-18: Python 3.10-3.12 interleave them this way)."""
+        def slow_read(*a, **k):
+            time.sleep(0.15)
+            return 0
+        monkeypatch.setattr(st, "_pre_position", slow_read)
+        self.cap("SimAI", 1, stagger_entries=2, stagger_interval_ms=0)
+        sigs = [f"PLACE;Leader;NQ 03-27;BUY;2;MARKET;;;DAY;;;NQ-MacroZoneB;ent:b:{i}" for i in (1, 2)]
+        plans = [p for s_ in sigs for p in st.plan_signal_legs(s_, pub_strategy="NQ-MacroZoneB")[0]
+                 if p["account"] == "SimAI"]
+        _run_plans(plans)
+        ids = {f.read_text().split(";")[12].split("~T")[0] for f in self.out.glob("oif_*.txt")
+               if ";SimAI;" in f.read_text()}
+        assert len(ids) == 1 and st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
     def test_an_entry_ninjatrader_rejects_gives_its_count_back(self):
         self.cap("SimAI", 1)
         self.send()
