@@ -200,6 +200,8 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
+    st._trade_counts.clear(); st._trade_counts_loaded = False; st._trade_counts_session = ""
+    st._max_loss_locked.clear(); st._max_loss_peak_saved.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -216,6 +218,8 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
+    st._trade_counts.clear(); st._trade_counts_loaded = False; st._trade_counts_session = ""
+    st._max_loss_locked.clear(); st._max_loss_peak_saved.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -7192,7 +7196,8 @@ class TestPnlObserve:
         self.settle(_plive(_prow("A", 1_300.0, realized=300.0)), 210.0)
         assert st.session_adjustments.get("A", 0.0) == 0.0
 
-    def test_the_session_anchor_survives_a_restart_of_the_app(self):
+    def test_the_session_anchor_survives_a_restart_of_the_app(self, monkeypatch):
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-18")   # any session: not the clock's
         st.active_account = "A"
         st.session_start_balances["A"] = 1_300.0
         st.session_realized_anchor["A"] = 300.0
@@ -17443,3 +17448,285 @@ class TestTheBarCloseBurstOf20261217:
         assert "LEG SUPERSEDED  account=Sim101  NQ-MacroZoneB BUY" in caplog.text
         assert "not placed" in st._alert_text and "_reset_not_placed" not in caplog.text
         assert "never confirmed flat" not in caplog.text
+
+
+class TestMaxTradesPerSessionEachStrategy:
+    """A rule's max_trades: entries per strategy per session, per account."""
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_output_dir, monkeypatch):
+        st.active_account = "Leader"
+        st.follower_accounts = ["SimAI", "Sim101"]
+        st.account_profiles.clear()
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+        monkeypatch.setattr(st, "output_directory", str(tmp_output_dir))
+        monkeypatch.setattr(st, "query_nt_positions", lambda *a, **k: {})
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-18")
+        self.out = tmp_output_dir
+        self.n = 0
+        yield
+        st.account_profiles.clear(); st.follower_accounts = []
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+
+    def send(self, pub="NQ-MacroZoneB", cmd="PLACE", side="BUY", manual=False, qty=1):
+        self.n += 1
+        sid = f"ent:{pub.lower()}:Nasdaq:2026-12-18T09:{self.n:02d}:00-05:00"
+        sig = f"{cmd};Leader;NQ 03-27;{side};{qty};MARKET;;;DAY;;;{pub};{sid}"
+        plans, skipped = st.plan_signal_legs(sig, pub_strategy=pub, manual=manual)
+        _run_plans(plans)
+        return {p["account"]: p["signal"].split(";")[0] for p in plans}, dict(skipped)
+
+    def cap(self, account, n, strategies=("NQ-MacroZoneB",), **more):
+        st.account_profiles[account] = {"default": st._coerce_rule({}),
+                                        "rules": [st._coerce_rule({"strategies": list(strategies),
+                                                                   "max_trades": n, **more}, scoped=True)]}
+
+    def test_the_entry_over_the_cap_is_skipped_and_says_why(self):
+        self.cap("SimAI", 2)
+        for _ in range(2):
+            sent, _ = self.send()
+            assert "SimAI" in sent
+        sent, skipped = self.send()
+        assert "SimAI" not in sent and {"Leader", "Sim101"} <= set(sent)
+        assert skipped["SimAI"] == "max trades: 2/2 this session on NQ-MacroZoneB"
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 2
+
+    def test_each_strategy_counts_its_own_entries(self):
+        self.cap("SimAI", 1, strategies=("NQ-MacroZoneB", "NQ-Cooldown"))
+        assert "SimAI" in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Cooldown")[0]               # its own count
+        assert "SimAI" not in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Sides")[0]                  # not under this rule at all
+        assert st.trade_counts_view()["SimAI"] == {"nqmacrozoneb": 1, "nqcooldown": 1, "nqsides": 1}
+
+    def test_a_default_rule_cap_covers_every_strategy_one_count_each(self):
+        st.account_profiles["SimAI"] = {"default": st._coerce_rule({"max_trades": 1})}
+        assert "SimAI" in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Sides")[0]
+        assert "SimAI" not in self.send("NQ-Sides")[0]
+
+    def test_a_staggered_entry_counts_once(self):
+        self.cap("SimAI", 2, stagger_entries=3, stagger_interval_ms=0)
+        self.send(qty=3)
+        bodies = [f.read_text() for f in self.out.glob("oif_*.txt") if ";SimAI;" in f.read_text()]
+        assert len(bodies) == 3
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
+    def test_a_reversal_over_the_cap_still_closes(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sent, _ = self.send(cmd="REVERSEPOSITION", side="SELL")
+        assert sent["SimAI"] == "CLOSEPOSITION" and sent["Sim101"] == "REVERSEPOSITION"
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
+    def test_exits_are_never_capped(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sent, _ = self.send(cmd="CLOSEPOSITION", side="")
+        assert sent["SimAI"] == "CLOSEPOSITION"
+
+    def test_a_delayed_leg_is_checked_again_when_it_writes(self, caplog):
+        self.cap("SimAI", 1, delay_ms=0, stagger_entries=2, stagger_interval_ms=0)
+        sigs = [f"PLACE;Leader;NQ 03-27;BUY;2;MARKET;;;DAY;;;NQ-MacroZoneB;ent:a:{i}" for i in (1, 2)]
+        plans = [p for s_ in sigs for p in st.plan_signal_legs(s_, pub_strategy="NQ-MacroZoneB")[0]]
+        assert sum(p["account"] == "SimAI" for p in plans) == 2       # both planned before either wrote
+        with caplog.at_level(logging.INFO):
+            _run_plans(plans)
+        ids = {f.read_text().split(";")[12].split("~T")[0] for f in self.out.glob("oif_*.txt")
+               if ";SimAI;" in f.read_text()}
+        assert ids == {"ent:a:1~SimAI"}
+        assert "max trades: 1/1 this session on NQ-MacroZoneB" in caplog.text
+
+    def test_an_entry_ninjatrader_rejects_gives_its_count_back(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sid = next(iter(st._trades_current()["SimAI"]["nqmacrozoneb"]))
+        st._fills_oid_sid[("SimAI", "a1b2c3")] = sid
+        st._bracket_guard_event(
+            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}:000|1|32|Order='a1b2c3/SimAI' Name='Entry' "
+            "New state='Rejected' Instrument='NQ MAR27' Action='Buy' Limit price=0 Stop price=0 Quantity=1 "
+            "Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='Order rejected' "
+            "Native error='Insufficient margin.'")
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+        assert "SimAI" in self.send()[0]
+
+    def test_manual_entries_do_not_count(self):
+        self.cap("SimAI", 1)
+        self.send(manual=True)
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+
+    def test_counts_survive_a_restart_and_reset_with_the_session(self, monkeypatch):
+        self.cap("SimAI", 1)
+        self.send()
+        st._trade_counts.clear(); st._trade_counts_loaded = False          # the app restarts
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+        assert "SimAI" not in self.send()[0]
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-21")
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+        assert "SimAI" in self.send()[0]
+
+    def test_the_rule_field_is_clamped_and_summarised(self):
+        assert st._coerce_rule({"max_trades": "7"})["max_trades"] == 7
+        assert st._coerce_rule({"max_trades": -3})["max_trades"] == 0
+        assert st._coerce_rule({"max_trades": 99999})["max_trades"] == 1000
+        st.account_profiles["SimAI"] = {"default": st._coerce_rule({"max_trades": 3})}
+        assert "≤3 trades/session each strategy" in st.profile_summary("SimAI")
+
+
+class TestAccountMaxLoss:
+    """A floor under the balance that outlives the session."""
+
+    S = "2026-12-18"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "SimA"
+        st.follower_accounts = []
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: self.S)
+        monkeypatch.setattr(st, "_bridge_fresh", lambda: False)
+        self.closed = []
+        monkeypatch.setattr(st, "close_account_positions", lambda a: self.closed.append(a) or ["NQ 03-27"])
+
+        async def flat(_accts):
+            return []
+        monkeypatch.setattr(st, "verify_flat", flat)
+        st.account_stops.clear()
+        yield
+        st.account_stops.clear(); st.follower_accounts = []
+
+    def bal(self, v):
+        st.session_current_balances["SimA"] = v
+
+    def day(self, date, last, adj=0.0):
+        with st._pnl_lock:
+            st._pnl_days(date[:7])[date] = {"accounts": {"SimA": {"start": last, "last": last, "adj": adj}}}
+
+    def save(self, **kw):
+        args = dict(account="SimA", amount=2000, kind="fixed", start=None, trail_stop=None)
+        args.update(kw)
+        return asyncio.run(st._web_set_max_loss(**args))
+
+    def check(self):
+        asyncio.run(st._max_loss_check("SimA"))
+
+    def test_fixed_floor_locks_and_flattens_at_the_floor(self, caplog):
+        self.bal(50_000.0)
+        ok, msg = self.save(start=50_000)
+        assert ok and "floor $48,000.00" in msg
+        self.bal(48_000.01); self.check()
+        assert "SimA" not in st.account_stops
+        self.bal(47_990.0)
+        with caplog.at_level(logging.WARNING):
+            self.check()
+        assert st.account_stops["SimA"] == "hard" and self.closed == ["SimA"]
+        hit = st.get_max_loss("SimA")["hit"]
+        assert hit["floor"] == 48_000.0 and hit["equity"] == 47_990.0
+        assert "ACCOUNT MAX LOSS  account=SimA  balance=$47,990.00 (cash)  floor=$48,000.00" in caplog.text
+
+    def test_the_lock_outlives_the_session_reset_and_a_restart(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        self.bal(47_000.0); self.check()
+        st.reset_session_pnl()
+        assert st.account_stops["SimA"] == "hard"
+        st.account_stops.clear(); st._max_loss_locked.clear()        # restart
+        st._max_loss_reapply_locks()
+        assert st.account_stops["SimA"] == "hard"
+        assert "SimA" not in st.copy_trade_accounts() or "SimA" in st.account_stops
+
+    def test_clearing_the_lock_rearms_it_and_says_if_it_is_still_under(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        self.bal(47_000.0); self.check()
+        ok, msg = asyncio.run(st._web_set_max_loss("SimA", None, None, clear_lock=True))
+        assert ok and "still under its floor" in msg and "SimA" not in st.account_stops
+        self.check()
+        assert st.account_stops["SimA"] == "hard"              # locked again
+        ok, msg = self.save(amount=4000, start=50_000)          # a re-save never clears a lock
+        assert st.get_max_loss("SimA")["hit"]
+        ok, msg = asyncio.run(st._web_set_max_loss("SimA", None, None, clear_lock=True))
+        assert ok and "still under" not in msg
+        self.check()
+        assert "SimA" not in st.account_stops
+
+    def test_trailing_end_of_session_follows_the_best_close_up_to_its_stop(self):
+        self.bal(50_000.0)
+        self.save(kind="eod", start=50_000)
+        st._max_loss_update("SimA", since="2026-12-15")
+        self.day("2026-12-15", 50_600.0); self.day("2026-12-16", 51_200.0); self.day("2026-12-17", 50_900.0)
+        self.bal(51_500.0)                                     # today's high does not count until it closes
+        s = st.max_loss_status("SimA")
+        assert s["peak"] == 51_200.0 and s["floor"] == 49_200.0
+        self.save(kind="eod", start=50_000, trail_stop=49_000)
+        assert st.max_loss_status("SimA")["floor"] == 49_000.0   # stopped trailing
+        self.bal(49_000.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_trailing_intraday_follows_the_highest_balance_seen(self):
+        self.bal(50_000.0)
+        self.save(kind="intraday", start=50_000, amount=2500)
+        self.bal(52_000.0); self.check()
+        s = st.max_loss_status("SimA")
+        assert s["peak"] == 52_000.0 and s["floor"] == 49_500.0
+        assert st.get_max_loss("SimA")["peak"] == 52_000.0       # written for a restart
+        self.bal(50_000.0); self.check()                         # +$0 on the day, but $2,000 off the high
+        assert "SimA" not in st.account_stops
+        self.bal(49_500.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_open_pnl_counts_when_the_addon_streams_it(self, monkeypatch):
+        self.bal(50_000.0); self.save(start=50_000)
+        monkeypatch.setattr(st, "_bridge_fresh", lambda: True)
+        monkeypatch.setattr(st, "_bridge_book", {"ts": time.time(), "accounts": {
+            "SimA": {"cash": 50_000.0, "equity": 47_900.0, "positions": [("NQ MAR27", 1)]}}})
+        s = st.max_loss_status("SimA")
+        assert s["equity"] == 47_900.0 and s["open_counted"] and s["room"] == -100.0
+        self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_deposits_and_withdrawals_move_the_floor(self):
+        self.bal(50_000.0)
+        self.day(self.S, 50_000.0, adj=300.0)                     # moved in before the limit: inside its start
+        self.save(start=50_000)
+        self.day(self.S, 51_300.0, adj=1_300.0)                   # + $1,000 deposited since
+        self.bal(49_100.0)                                        # $1,900 down on trading, not $900
+        s = st.max_loss_status("SimA")
+        assert s["moved"] == 1_000.0 and s["floor"] == 49_000.0 and s["room"] == 100.0
+
+    def test_changing_the_amount_keeps_the_trail_a_new_kind_starts_over(self):
+        self.bal(50_000.0)
+        self.save(kind="intraday", start=50_000)
+        st._max_loss_update("SimA", peak=53_000.0, since="2026-12-10")
+        self.save(kind="intraday", start=50_000, amount=3000)
+        ml = st.get_max_loss("SimA")
+        assert ml["peak"] == 53_000.0 and ml["since"] == "2026-12-10" and ml["amount"] == 3000.0
+        self.save(kind="fixed", start=50_000)
+        ml = st.get_max_loss("SimA")
+        assert ml["peak"] is None and ml["since"] == self.S
+
+    def test_what_it_refuses(self):
+        self.bal(50_000.0)
+        assert not self.save(amount=-5)[0]
+        assert not self.save(kind="weekly")[0]
+        ok, msg = self.save(kind="eod", start=50_000, trail_stop=47_000)
+        assert not ok and "must be above the starting floor" in msg
+        st.session_current_balances.pop("SimA")
+        ok, msg = self.save()
+        assert not ok and "enter the starting balance" in msg
+
+    def test_blank_start_takes_the_current_balance_and_off_removes_it_lock_and_all(self):
+        self.bal(61_234.5)
+        assert self.save()[0]
+        assert st.get_max_loss("SimA")["start"] == 61_234.5
+        self.bal(59_000.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+        ok, msg = self.save(kind="off")
+        assert ok and st.get_max_loss("SimA") is None and "SimA" not in st.account_stops
+
+    def test_saving_the_session_limits_leaves_the_max_loss_alone(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        st.set_account_limits("SimA", 500, "soft", -300, "hard")
+        assert st.get_max_loss("SimA")["amount"] == 2000.0
+
+    def test_the_web_rows_carry_it(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        row = next(a for a in st.web_state()["accounts"] if a["name"] == "SimA")
+        assert row["max_loss"]["floor"] == 48_000.0 and row["max_loss"]["room"] == 2_000.0
