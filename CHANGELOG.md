@@ -1,6 +1,32 @@
 # Changelog
 
-## 1.0.6rc2 — 2026-12-17 (pre-release)
+## 1.0.6rc2 — 2026-12-18 (pre-release)
+
+### New: max trades per session on a strategy
+A scoped rule (or the account default) takes a **Max trades** value: the
+most entries the account takes on each strategy the rule covers in one
+session, counted from the 4:20 PM ET reset. An entry counts once it is
+written to NinjaTrader; a staggered entry counts once; one NinjaTrader
+rejects gives its count back; skipped or gated signals and manual trades
+never count. Over the cap the entry is skipped with the reason in the
+log, a reversal becomes a close, and exits always go through. A delayed
+or staggered entry is checked again when it writes. Counts survive a
+restart and show under the rule in the web editor; the terminal rule
+editor has it as item 10 (a scoped rule's Scope moved to 11).
+
+### New: account max loss
+A floor under an account's balance that, unlike the session stop, does
+not reset: **fixed** (starting balance − amount), **trailing end of
+session** (follows the best finished-session close, like Topstep's
+Maximum Loss Limit) or **trailing intraday** (follows the highest
+balance, open profit included, like Apex's trailing threshold), with an
+optional balance where the trailing stops. Judged on equity while the
+bridge AddOn streams it, on cash otherwise; deposits and withdrawals
+SocketTrader has identified move the floor with them. At the floor the
+account is flattened and locked — through every later session and
+through restarts — until the lock is cleared in its settings; the grid
+shows MAX LOSS. Set in the account's settings on the web page (Account
+max loss), saved apart from the session limits.
 
 ### OUT OF SYNC no longer flags accounts that are not meant to trade a strategy
 - **Cause.** "In sync" compared each follower's positions with the

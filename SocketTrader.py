@@ -890,12 +890,14 @@ def reset_session_pnl():
     _no_baseline_warned.clear()
     session_contracts.clear()
     account_stops.clear()
+    _max_loss_locked.clear()
     soft_stopped = False
     hard_stopped = False
     signal_count = 0
     _clear_positive_stops()
     set_session_state("ready")
     clear_saved_session()
+    _max_loss_reapply_locks()        # a max loss outlives the session
 
 
 # ---------- Input sanitization / validation ----------
@@ -2072,6 +2074,7 @@ DEFAULT_RULE = {
     "reset_verify": "inherit",  # inherit (global) | on | off — wait for PROOF the
                                 # standing position cleared before an opposite-
                                 # direction reset entry, instead of a blind settle
+    "max_trades": 0,            # entries per strategy per session (4:20 PM ET reset); 0 = no cap
 }
 
 RULE_CLAMPS = {
@@ -2081,6 +2084,7 @@ RULE_CLAMPS = {
     "delay_jitter_ms": (0, 600_000),
     "stagger_entries": (1, 10),
     "stagger_interval_ms": (0, 600_000),
+    "max_trades": (0, 1000),
 }
 
 account_profiles: dict[str, dict] = {}   # account -> {"default": rule, "rules": [rule...]}
@@ -2170,7 +2174,7 @@ def _coerce_rule(raw: dict, scoped: bool = False) -> dict:
         except (TypeError, ValueError):
             pass
     for key in ("max_contracts", "delay_ms", "delay_jitter_ms",
-                "stagger_entries", "stagger_interval_ms"):
+                "stagger_entries", "stagger_interval_ms", "max_trades"):
         if key in raw:
             try:
                 lo, hi = RULE_CLAMPS[key]
@@ -2891,6 +2895,8 @@ def describe_profile(prof: dict | None) -> str:
         bits.append(f"delay {base['delay_ms']}{jit}ms")
     if base["stagger_entries"] > 1:
         bits.append(f"{base['stagger_entries']}×{base['stagger_interval_ms']}ms")
+    if base["max_trades"]:
+        bits.append(f"≤{base['max_trades']} trades/session each strategy")
     if base["atm"]:
         bits.append(f"ATM:{base['atm']}")
     if base["ai"]:
@@ -3356,6 +3362,17 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
                             f"inherited from the leader's rule for {pub_strategy or 'this signal'}")
             rule["direction"] = leader_direction
         final, skip_reason, meta = transform_signal_for_account(canonical, account, rule)
+        if final is not None and not manual:
+            fcmd = final.split(";", 1)[0].strip().upper()
+            capped = (_trade_cap_reason(account, rule, pub_strategy or (envelope or {}).get("strategy", ""))
+                      if fcmd in ("PLACE", "REVERSEPOSITION") else None)
+            if capped and fcmd == "PLACE":
+                final, skip_reason = None, capped
+            elif capped:
+                fp = final.split(";")
+                final = f"CLOSEPOSITION;{fp[1] if len(fp) > 1 else ''};{fp[2] if len(fp) > 2 else ''};;;;;;;;;;"
+                meta["note"] = f"downgraded to CLOSEPOSITION ({capped})"
+                logger.info(f"TRADE CAP  account={account}  reversal downgraded to a close — {capped}")
         if final is None:
             skipped.append((account, skip_reason or "skipped"))
             logger.info(f"LEG SKIPPED  account={account}  reason={skip_reason}  signal={canonical}")
@@ -3680,6 +3697,125 @@ def _note_contract(signal_text: str):
     parts = signal_text.split(";")
     if len(parts) >= 3 and parts[2] and len(session_contracts) < MAX_SESSION_CONTRACTS:
         session_contracts.add(parts[2])
+
+
+# ---------- Max trades per session, per strategy ----------
+# A rule's `max_trades` caps how many entries an account takes on EACH
+# publisher strategy the rule covers in one session (4:20 PM ET to 4:20 PM
+# ET, the session P&L's own boundary). An entry counts once it is written
+# to NinjaTrader — staggered tranches and a reversal's one file count once,
+# by the entry's strategy id — and is handed back if NinjaTrader's log shows
+# that entry rejected. Skipped and gated signals never count. Exits are
+# never capped: a reversal over the cap still closes what stands. Counts
+# live in config ("trade_counts") so a restart mid-session keeps them.
+
+_trade_counts: dict[str, dict[str, list[str]]] = {}   # account -> {strategy key -> entry ids}
+_trade_counts_session = ""
+_trade_counts_loaded = False
+
+
+def _trade_session() -> str:
+    """The session a count belongs to: the session id (its close date), or
+    the ET calendar date outside session hours."""
+    return get_session_id() or datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def _trade_strategy_key(name: str) -> str:
+    """One strategy, however the wire spells it: 'NQ-MacroZoneB' and
+    'nq_macrozoneb' count together; 'ES-ChopFade' and 'NQ-ChopFade' do not."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _trade_entry_id(sid: str) -> str:
+    """An entry's own id, tranche suffix off: tranches of one entry count once."""
+    return re.sub(r"~T\d+$", "", (sid or "").strip())
+
+
+def _trades_current() -> dict[str, dict[str, list[str]]]:
+    """This session's counts, loaded once from config and emptied when the
+    session turns over."""
+    global _trade_counts, _trade_counts_session, _trade_counts_loaded
+    sess = _trade_session()
+    if not _trade_counts_loaded:
+        _trade_counts_loaded = True
+        saved = load_config().get("trade_counts")
+        if isinstance(saved, dict) and saved.get("session") == sess:
+            for acct, by in (saved.get("counts") or {}).items():
+                if isinstance(by, dict):
+                    _trade_counts[str(acct)] = {
+                        str(k): [str(x) for x in v if str(x)]
+                        for k, v in by.items() if isinstance(v, list)}
+        _trade_counts_session = sess
+    if _trade_counts_session != sess:
+        if _trade_counts:
+            logger.info(f"TRADE CAP  new session {sess} — every strategy's count back to 0")
+        _trade_counts = {}
+        _trade_counts_session = sess
+    return _trade_counts
+
+
+def _trades_save():
+    cfg = load_config()
+    cfg["trade_counts"] = {"session": _trade_counts_session, "counts": _trade_counts}
+    save_config(cfg)
+
+
+def trades_taken(account: str, strategy: str) -> int:
+    """Entries this account took on this strategy this session."""
+    key = _trade_strategy_key(strategy)
+    return len(_trades_current().get(account, {}).get(key, [])) if key else 0
+
+
+def _trade_cap_reason(account: str, rule: dict, strategy: str) -> str | None:
+    """Why this account may take no more entries on this strategy this
+    session, or None. No cap, or no strategy name to count by: None."""
+    cap = int(rule.get("max_trades") or 0)
+    key = _trade_strategy_key(strategy)
+    if cap <= 0 or not key:
+        return None
+    n = trades_taken(account, strategy)
+    if n < cap:
+        return None
+    return f"max trades: {n}/{cap} this session on {strategy}"
+
+
+def _trade_cap_note(account: str, strategy: str, sid: str):
+    """One entry written for this account and strategy: counted, once."""
+    key, eid = _trade_strategy_key(strategy), _trade_entry_id(sid)
+    if not key or not eid:
+        return
+    ids = _trades_current().setdefault(account, {}).setdefault(key, [])
+    if eid in ids:
+        return
+    ids.append(eid)
+    _trades_save()
+
+
+def _trade_cap_release(account: str, sid: str):
+    """NinjaTrader rejected this entry: it never traded, so it gives its
+    count back."""
+    eid = _trade_entry_id(sid)
+    if not eid:
+        return
+    for key, ids in _trades_current().get(account, {}).items():
+        if eid in ids:
+            ids.remove(eid)
+            _trades_save()
+            logger.info(f"TRADE CAP  account={account}  entry {eid} rejected by NinjaTrader — "
+                        f"not counted ({len(ids)} now on {key})")
+            return
+
+
+def _plan_trade_cap(plan: dict) -> str | None:
+    """_trade_cap_reason for one planned leg (its account, rule, strategy)."""
+    ident = plan.get("strat_ident") or ("", "")
+    return _trade_cap_reason(plan["account"], plan["rule"], ident[1] or ident[0])
+
+
+def trade_counts_view() -> dict[str, dict[str, int]]:
+    """Every account's counts this session, for the web UI."""
+    return {a: {k: len(v) for k, v in by.items() if v}
+            for a, by in _trades_current().items()}
 
 
 def account_role(account: str) -> str:
@@ -4155,6 +4291,8 @@ def _ledger_note_file(plan: dict, sig: str):
     if cmd in ("PLACE", "REVERSEPOSITION") and len(parts) >= 13:
         _ledger_note_entry(account, parts[2], parts[3], parts[4], ident,
                            parts[12], reset=(cmd == "REVERSEPOSITION"))
+        if not plan.get("manual"):
+            _trade_cap_note(account, ident[1] or ident[0], parts[12])
         # The leg's part in the signal, for the trade log: the leader's
         # own entry carries no mark, a follower's is a copy of it, and a
         # round-robin pick is the rotation's one draw.
@@ -5856,6 +5994,13 @@ async def execute_plans(plans: list[dict], sig_id: str | None = None) -> list[st
             task.add_done_callback(_leg_tasks.discard)
             continue
         account = plan["account"]
+        if plan["command"] == "PLACE" and not plan.get("manual"):
+            capped = _plan_trade_cap(plan)      # a signal planned while another was being written
+            if capped:
+                logger.info(f"LEG SKIPPED  account={account}  reason={capped}  signal={plan['signal']}")
+                if plan.get("rr_pick"):
+                    _rr_return(account)
+                continue
         wrote_any = False
         for sig in plan["files"]:
             try:
@@ -6038,6 +6183,11 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
         reason = _leg_blocked(account, manual, role)
         if not reason and plan.get("expiry") and time.time() >= plan["expiry"]:
             reason = f"signal expired {_expiry_clock(plan['expiry'])}"     # a delay, an AI gate or a stagger outlived it
+        if not reason and i == 0 and not manual:
+            # Another entry on this strategy may have been written while
+            # this one waited on its delay or gate — and a capped entry
+            # must not reset the account on its way out.
+            reason = _plan_trade_cap(plan)
         if reason:
             logger.info(f"LEG ABORTED  account={account}  at tranche {i + 1}/{len(tranches)}  reason={reason}")
             break
@@ -6073,6 +6223,14 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                     if not flat:
                         _reset_not_placed(account, plan["instrument"])
                         break
+        if first and not manual:
+            # Checked again with nothing awaited between here and the count
+            # (_ledger_note_file): two legs that both waited — on NinjaTrader's
+            # position read, on a reset — cannot both pass a cap of one.
+            capped = _plan_trade_cap(plan)
+            if capped:
+                logger.info(f"LEG ABORTED  account={account}  at tranche 1/{len(tranches)}  reason={capped}")
+                break
         path = write_signal_to_file(sig)
         if not path:
             logger.error(f"LEG WRITE FAIL  account={account}  tranche={i + 1}  signal={sig}")
@@ -10135,7 +10293,7 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
                   3: ("qty_mode", "qty_value", "max_contracts"),
                   4: ("direction",), 5: ("delay_ms", "delay_jitter_ms"),
                   6: ("stagger_entries", "stagger_interval_ms"),
-                  7: ("atm",), 8: ("ai",), 9: ("reset_verify",)}
+                  7: ("atm",), 8: ("ai",), 9: ("reset_verify",), 10: ("max_trades",)}
     while True:
         eff = {**DEFAULT_RULE, **{k: v for k, v in rule.items() if k in DEFAULT_RULE}}
 
@@ -10153,6 +10311,8 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
             f" · cap {eff['max_contracts']}" if eff["max_contracts"] else "")
         ai = eff["ai"]
         ai_label = "off" if not ai else f"{ai['provider']} · {ai['model'] or 'default'}"
+        trades_label = (f"{eff['max_trades']} per session, each strategy"
+                        if eff["max_trades"] else "no cap")
         rv_label = {"on": "on — wait for proof flat",
                     "off": "off — blind settle",
                     "inherit": "inherit (global)"}.get(eff["reset_verify"], eff["reset_verify"])
@@ -10166,11 +10326,12 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
             f"7.{mark('atm')} ATM override  {eff['atm'] or 'inherit'}",
             f"8.{mark('ai')} AI gate       {ai_label}",
             f"9.{mark('reset_verify')} Reset verify  {rv_label}",
+            f"10.{mark('max_trades')}Max trades    {trades_label}",
         ]
         if scoped:
             scope = (f"{', '.join(rule.get('symbols', [])) or 'any symbol'} · "
                      f"{', '.join(rule.get('strategies', [])) or 'any strategy'}")
-            lines.append(f"10. Scope         {scope[:40]}")
+            lines.append(f"11. Scope         {scope[:40]}")
         _prof_box(title, lines, [
             "* = set here · number = edit · -number = reset field",
             "Exits are never blocked, delayed, or AI-gated.",
@@ -10275,7 +10436,11 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
                 rule["reset_verify"] = "off"
             elif raw_v:
                 print(Fore.YELLOW + "  ⚠  Unknown — unchanged." + Style.RESET_ALL)
-        elif n == 10 and scoped:
+        elif n == 10:
+            rule["max_trades"] = await _ask_int(
+                "MAX TRADES per session, each strategy (0 = no cap)", eff["max_trades"],
+                *RULE_CLAMPS["max_trades"])
+        elif n == 11 and scoped:
             await _edit_rule_scope(rule)
 
 
@@ -11763,6 +11928,213 @@ def set_account_limits(account: str, target: float, target_mode: str, stop: floa
     return save_config(cfg)
 
 
+# ---------- Account max loss ----------
+# The session stop resets every 4:20 PM. An account's MAX LOSS does not: it
+# is a floor under the account's balance, the way a prop firm's maximum loss
+# limit is, and an account that reaches it is flattened and LOCKED — every
+# session after, and through restarts — until the trader clears the lock.
+#   fixed     floor = starting balance − amount; it never moves.
+#   eod       the floor follows the highest finished-session close up
+#             (Topstep's Maximum Loss Limit).
+#   intraday  the floor follows the highest balance seen, open P&L
+#             included (Apex's trailing threshold).
+# A trailing floor stops rising at `trail_stop` when one is set (Topstep:
+# the starting balance; Apex: starting balance + $100). Measured on equity
+# — cash plus open P&L — whenever the AddOn streams it, cash alone
+# otherwise. Money SocketTrader has identified as a deposit or withdrawal
+# moves the floor with it (it is not trading). Stored apart from the
+# session limits (config "account_max_loss"), so saving those never
+# touches it.
+
+MAX_LOSS_KINDS = ("fixed", "eod", "intraday")
+MAX_LOSS_KIND_LABEL = {"fixed": "fixed floor", "eod": "trailing (end of session)",
+                       "intraday": "trailing (intraday)"}
+MAX_LOSS_PEAK_SAVE_S = 15.0     # an intraday peak is written at most this often
+_max_loss_peak_saved: dict[str, float] = {}   # account -> monotonic stamp of the last peak write
+_max_loss_locked: set[str] = set()            # accounts whose account_stops entry is the max loss's
+
+
+def _finite(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def get_max_loss(account: str) -> dict | None:
+    """One account's max-loss setting, typed, or None when it has none."""
+    raw = config_get_sub("account_max_loss", account)
+    if not isinstance(raw, dict):
+        return None
+    amount = _finite(raw.get("amount")) or 0.0
+    start = _finite(raw.get("start"))
+    if amount <= 0 or start is None or start <= 0:
+        return None
+    kind = str(raw.get("kind") or "fixed").strip().lower()
+    hit = raw.get("hit")
+    return {
+        "amount": round(amount, 2),
+        "kind": kind if kind in MAX_LOSS_KINDS else "fixed",
+        "start": round(start, 2),
+        "trail_stop": _finite(raw.get("trail_stop")),
+        "since": str(raw.get("since") or ""),
+        "adj0": _finite(raw.get("adj0")) or 0.0,
+        "peak": _finite(raw.get("peak")),
+        "hit": hit if isinstance(hit, dict) else None,
+    }
+
+
+def _max_loss_write(account: str, rec: dict | None) -> bool:
+    cfg = load_config()
+    book = cfg.get("account_max_loss")
+    if not isinstance(book, dict):
+        book = {}
+    if rec is None:
+        book.pop(account, None)
+    else:
+        book[account] = rec
+    cfg["account_max_loss"] = book
+    return save_config(cfg)
+
+
+def _max_loss_update(account: str, **changes) -> bool:
+    cfg = load_config()
+    book = cfg.get("account_max_loss")
+    rec = book.get(account) if isinstance(book, dict) else None
+    if not isinstance(rec, dict):
+        return False
+    rec.update(changes)
+    return save_config(cfg)
+
+
+def _max_loss_session() -> str:
+    return get_session_id() or datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def _max_loss_day_adj(account: str, session: str) -> float:
+    """Transfers SocketTrader has identified on this account in one session
+    (the P&L record's own `adj`)."""
+    with _pnl_lock:
+        days = _pnl_days(session[:7])
+        a = ((days.get(session) or {}).get("accounts") or {}).get(account)
+    return (_finite(a.get("adj")) or 0.0) if isinstance(a, dict) else 0.0
+
+
+def _max_loss_history(account: str, since: str, adj0: float,
+                      current: str) -> tuple[float, list[float]]:
+    """(money moved in or out since the limit was set, the trading-balance
+    close of every finished session since) from the P&L records — the
+    trading balance being the balance less those transfers."""
+    months = sorted({m for m in _pnl_months() if m >= since[:7]} | {current[:7]})
+    moved, closes = 0.0, []
+    with _pnl_lock:
+        for month in months:
+            days = _pnl_days(month)
+            for date in sorted(days):
+                if not date.startswith(month + "-") or date < since or date > current:
+                    continue
+                a = ((days[date] or {}).get("accounts") or {}).get(account)
+                if not isinstance(a, dict):
+                    continue
+                adj = _finite(a.get("adj")) or 0.0
+                if date == since:
+                    adj -= adj0           # moved before the limit was set: inside its start
+                moved += adj
+                last = _finite(a.get("last"))
+                if date < current and last is not None:
+                    closes.append(last - moved)
+    return round(moved, 2), closes
+
+
+def _max_loss_equity(account: str) -> tuple[float | None, bool]:
+    """(the account's balance to judge, whether it counts open P&L): the
+    AddOn's equity when it is streaming, NinjaTrader's cash otherwise."""
+    book = _bridge_book
+    if _bridge_fresh() and book:
+        eq = (book["accounts"].get(account) or {}).get("equity")
+        if eq is not None and abs(eq) > BALANCE_ZERO_EPS and account not in _balance_suspect_since:
+            return float(eq), True
+    cur = session_current_balances.get(account)
+    if cur is None or account in _balance_suspect_since:
+        return None, False
+    return float(cur), account == active_account and _live_bridge_connected
+
+
+def max_loss_status(account: str) -> dict | None:
+    """Where an account stands against its max loss, or None without one:
+    kind, amount, starting balance, the peak the floor trails, the floor
+    and the room left (both in real balance terms), the balance judged and
+    whether it counts open P&L, and the lock when it was hit."""
+    ml = get_max_loss(account)
+    if not ml:
+        return None
+    cur = _max_loss_session()
+    moved, closes = _max_loss_history(account, ml["since"] or cur, ml["adj0"], cur)
+    eq, with_open = _max_loss_equity(account)
+    start, amount = ml["start"], ml["amount"]
+    eq_tb = (eq - moved) if eq is not None else None
+    if ml["kind"] == "fixed":
+        peak = start
+    elif ml["kind"] == "eod":
+        peak = max([start] + closes)
+    else:
+        peak = max([start, ml["peak"] or start] + closes + ([eq_tb] if eq_tb is not None else []))
+    floor = peak - amount
+    if ml["kind"] != "fixed" and ml["trail_stop"] is not None:
+        floor = min(floor, ml["trail_stop"])
+    floor = max(floor, start - amount)
+    return {
+        "kind": ml["kind"], "amount": amount, "start": start, "trail_stop": ml["trail_stop"],
+        "peak": round(peak, 2), "floor": round(floor + moved, 2), "moved": moved,
+        "equity": None if eq is None else round(eq, 2), "open_counted": with_open,
+        "room": None if eq is None else round(eq_tb - floor, 2),
+        "since": ml["since"], "hit": ml["hit"],
+    }
+
+
+async def _max_loss_check(account: str):
+    """One account against its max loss (balance_monitor, every poll):
+    keep an intraday peak, and at or under the floor flatten and lock."""
+    st = max_loss_status(account)
+    if not st or st["hit"] or st["equity"] is None:
+        return
+    if st["kind"] == "intraday":
+        ml = get_max_loss(account) or {}
+        if st["peak"] > (ml.get("peak") or st["start"]) + 0.005:
+            now = time.monotonic()
+            if now - _max_loss_peak_saved.get(account, 0.0) >= MAX_LOSS_PEAK_SAVE_S:
+                _max_loss_peak_saved[account] = now
+                _max_loss_update(account, peak=st["peak"])
+    if st["room"] > 0.005:
+        return
+    hit = {"ts": time.time(), "session": _max_loss_session(), "equity": st["equity"],
+           "floor": st["floor"], "kind": st["kind"]}
+    _max_loss_update(account, hit=hit,
+                     **({"peak": st["peak"]} if st["kind"] == "intraday" else {}))
+    _max_loss_locked.add(account)
+    logger.warning(
+        f"ACCOUNT MAX LOSS  account={account}  balance=${st['equity']:,.2f}"
+        f"{' (open P&L counted)' if st['open_counted'] else ' (cash)'}  floor=${st['floor']:,.2f}  "
+        f"{MAX_LOSS_KIND_LABEL[st['kind']]} ${st['amount']:,.2f} from ${st['start']:,.2f}"
+        f" (peak ${st['peak']:,.2f})  — flattened and locked until the lock is cleared")
+    await _trip_account(account, "hard", "max_loss",
+                        st["equity"] - st["moved"] - st["start"], st["floor"] - st["moved"] - st["start"])
+
+
+def _max_loss_reapply_locks():
+    """Every account that hit its max loss stays out of every session until
+    the trader clears it — the session reset and a restart included."""
+    book = load_config().get("account_max_loss")
+    for account, rec in (book.items() if isinstance(book, dict) else ()):
+        if isinstance(rec, dict) and isinstance(rec.get("hit"), dict) and account not in account_stops:
+            account_stops[account] = "hard"
+            _max_loss_locked.add(account)
+            logger.info(f"ACCOUNT MAX LOSS  {account} stays locked (hit "
+                        f"{rec['hit'].get('session', '?')}) — clear the lock to trade it again")
+    _recompute_session_lock()
+
+
 def query_nt_balance(account: str) -> float | None:
     """Query current cash balance for a specific account from ATI."""
     accounts = query_nt_accounts(nt_port)
@@ -12495,6 +12867,8 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
             book.pop(min(done or list(book), key=lambda k: book[k][2]), None)
         # no return: a Filled close is also a fill the orphan check below must see
     m = _NT_REJECT_RE.search(line)
+    if m and m["name"] == "Entry":
+        _trade_cap_release(m["acct"], _fills_oid_sid.get((m["acct"], m["oid"])) or "")
     if m:
         stamp = _nt_log_stamp(line)
         if stamp is not None and now - stamp > BRACKET_GUARD_MAX_AGE_S:
@@ -13277,6 +13651,8 @@ _TRIP_STATE = {
     ("stop", "soft"):   ("soft_stop",   Fore.RED,   "⛔", "STOP HIT",  "Limit", "P to resume"),
     ("target", "hard"): ("hard_target", Fore.GREEN, "🎯", "TARGET HIT", "Target", "⇧X=EXIT"),
     ("target", "soft"): ("soft_target", Fore.GREEN, "🎯", "TARGET HIT", "Target", "P to resume"),
+    ("max_loss", "hard"): ("hard_stop", Fore.RED, "⛔", "ACCOUNT MAX LOSS", "Floor",
+                           "locked until you clear it (account settings)"),
 }
 
 
@@ -13598,6 +13974,11 @@ async def balance_monitor():
             # account tripping only flattens and locks that account; the
             # others keep trading the signal.
             for acct in target_accounts():
+                if acct not in _max_loss_locked:
+                    try:
+                        await _max_loss_check(acct)
+                    except Exception as exc:
+                        logger.error(f"ACCOUNT MAX LOSS  {acct}: check failed: {exc!r}")
                 if acct in account_stops:
                     continue  # already locked (hard) or paused-out (soft)
                 if acct not in session_start_balances:
@@ -13939,6 +14320,7 @@ async def listen(token: str):
 
                 # Restore persisted session if still in the same trading session
                 restored = restore_session_state()
+                _max_loss_reapply_locks()
 
                 # Snapshot account balances (realized CashValue) for the
                 # session P&L baseline. When an ATM stop or target fills and
@@ -14518,6 +14900,7 @@ def web_state() -> dict:
             "prop": is_prop_account(name),
             "profile": profile_summary(name),
             "limits": get_account_limits(name),
+            "max_loss": max_loss_status(name),
         })
     atm_templates = list_atm_strategies()   # one disk glob, reused below
     return {
@@ -14550,6 +14933,7 @@ def web_state() -> dict:
         # actually seen on the wire, not ATM-template spellings.
         "strategies_seen": list(pub_strategies_seen),
         "rule_defaults": dict(DEFAULT_RULE),
+        "trade_counts": trade_counts_view(),
         "catalog": instrument_catalog(),
         "favorites": [f for f in (config_get("web_favorites") or [])
                       if isinstance(f, str)][:12],
@@ -14856,6 +15240,105 @@ async def _web_set_strategy(name, follow_publisher=None) -> tuple[bool, str]:
     refresh_terminal()
     logger.info(f"WEB STRATEGY  {'; '.join(msg_bits)}")
     return True, " · ".join(msg_bits) or "no change"
+
+
+async def _web_set_max_loss(account, amount, kind, start=None, trail_stop=None,
+                            clear_lock=False) -> tuple[bool, str]:
+    """Set, change, switch off, or clear the lock of one account's max loss.
+
+    Changing only the amount or the trailing stop keeps the floor's history
+    (its start, its peak); a new kind or starting balance starts it over.
+    Clearing the lock leaves the setting armed — an account still at or
+    under its floor locks again at the next poll."""
+    acct = sanitize_ati(str(account or "").strip())
+    if not acct:
+        return False, "account required"
+    if clear_lock:
+        st = get_max_loss(acct)
+        if not st or not st["hit"]:
+            return False, f"{acct} is not locked by its max loss"
+        _max_loss_update(acct, hit=None)
+        if acct in _max_loss_locked:
+            _max_loss_locked.discard(acct)
+            if account_stops.get(acct) == "hard":
+                del account_stops[acct]
+            _recompute_session_lock()
+        logger.warning(f"ACCOUNT MAX LOSS  {acct} lock cleared from the web page")
+        _dash_set_alert(Fore.GREEN + f"  ▶  {acct}: max-loss lock cleared" + Style.RESET_ALL)
+        now = max_loss_status(acct)
+        tail = ""
+        if now and now["room"] is not None and now["room"] <= 0:
+            tail = (f" — still under its floor (${now['floor']:,.2f}); it locks again at the next "
+                    "check unless the limit changes")
+        return True, f"max-loss lock cleared for {acct}{tail}" + config_save_warning()
+    kind = str(kind or "").strip().lower()
+    try:
+        amt = float(amount or 0)
+    except (TypeError, ValueError):
+        return False, "max loss must be a number"
+    if kind == "off" or amt == 0:
+        prev = get_max_loss(acct)
+        _max_loss_write(acct, None)
+        if acct in _max_loss_locked:
+            _max_loss_locked.discard(acct)
+            if account_stops.get(acct) == "hard":
+                del account_stops[acct]
+            _recompute_session_lock()
+        logger.info(f"ACCOUNT MAX LOSS  {acct} switched off" + (" (its lock with it)" if prev and prev["hit"] else ""))
+        return True, f"max loss off for {acct}" + config_save_warning()
+    if kind not in MAX_LOSS_KINDS:
+        return False, "kind must be fixed, eod or intraday"
+    if not math.isfinite(amt) or amt <= 0:
+        return False, "max loss must be a positive dollar amount (how far the balance may fall)"
+
+    def _bal(v, what):
+        if v is None or str(v).strip() == "":
+            return None, None
+        try:
+            f = float(str(v).replace(",", "").replace("$", ""))
+        except (TypeError, ValueError):
+            return None, f"{what} must be a number"
+        if not math.isfinite(f) or f <= 0:
+            return None, f"{what} must be a positive balance"
+        return round(f, 2), None
+    st_bal, err = _bal(start, "starting balance")
+    if err:
+        return False, err
+    if st_bal is None:
+        st_bal, _open = _max_loss_equity(acct)
+        if st_bal is None:
+            return False, f"no balance known for {acct} yet — enter the starting balance"
+        st_bal = round(st_bal, 2)
+    trail, err = _bal(trail_stop, "trailing stop")
+    if err:
+        return False, err
+    if trail is not None and kind == "fixed":
+        trail = None
+    if trail is not None and trail <= st_bal - amt:
+        return False, (f"the trailing stop (${trail:,.2f}) must be above the starting floor "
+                       f"(${st_bal - amt:,.2f})")
+    prev = get_max_loss(acct)
+    sess = _max_loss_session()
+    keep = prev and prev["kind"] == kind and abs(prev["start"] - st_bal) < 0.005
+    rec = {"amount": round(amt, 2), "kind": kind, "start": st_bal,
+           "since": prev["since"] if keep else sess,
+           "adj0": prev["adj0"] if keep else _max_loss_day_adj(acct, sess)}
+    if trail is not None:
+        rec["trail_stop"] = trail
+    if keep and prev["peak"] is not None:
+        rec["peak"] = prev["peak"]
+    if prev and prev["hit"]:
+        rec["hit"] = prev["hit"]          # a lock is cleared on purpose, never by a re-save
+    if not _max_loss_write(acct, rec) and not _cfg_unsaved:
+        return False, f"max loss for {acct} was NOT saved{config_save_warning()}"
+    now = max_loss_status(acct) or {}
+    logger.info(f"ACCOUNT MAX LOSS  {acct}  {MAX_LOSS_KIND_LABEL[kind]} ${amt:,.2f} from "
+                f"${st_bal:,.2f}{f' (trailing stops at ${trail:,.2f})' if trail else ''}  "
+                f"floor now ${now.get('floor', 0):,.2f}" + ("" if keep else "  (started over)"))
+    room = now.get("room")
+    roomtxt = f", ${room:,.2f} above it" if room is not None else ""
+    return True, (f"max loss saved for {acct}: {MAX_LOSS_KIND_LABEL[kind]}, floor "
+                  f"${now.get('floor', st_bal - amt):,.2f}{roomtxt}") + config_save_warning()
 
 
 async def _web_set_limits(account, target, target_mode, stop, stop_mode) -> tuple[bool, str]:
@@ -15405,6 +15888,7 @@ def web_live(force: bool = False) -> dict:
                 "stop": account_stops.get(name),
                 "profile": profile_summary(name),
                 "limits": get_account_limits(name),
+                "max_loss": max_loss_status(name) if name in managed else None,
                 "positions": [p for p in snap["positions"] if p["account"] == name],
                 # NinjaTrader lists every account its connections have ever
                 # reported — closed evaluations included — so the page can
@@ -20299,6 +20783,10 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
                     data.get("account"), data.get("target"),
                     data.get("target_mode"), data.get("stop"),
                     data.get("stop_mode")))
+            elif path == "/api/max_loss":
+                ok, msg = _web_run(_web_set_max_loss(
+                    data.get("account"), data.get("amount"), data.get("kind"),
+                    data.get("start"), data.get("trail_stop"), bool(data.get("clear_lock"))))
             elif path == "/api/profiles":
                 ok, msg = _web_run(_web_set_profiles(data.get("profiles"),
                                                      data.get("only")))
@@ -21184,7 +21672,12 @@ function renderAccounts(){
     tr.appendChild(cells.work=td("num"+(a.working?"":" dim"),a.working||"—"));
 
     const at=el("td");at.style.textAlign="right";
-    if(a.stop)at.appendChild(el("span","tag bad",a.stop.toUpperCase()));
+    const mlHit=a.max_loss&&a.max_loss.hit;
+    if(mlHit){const t=el("span","tag bad","MAX LOSS");
+      t.title="Hit its account max loss (floor $"+a.max_loss.floor.toLocaleString()+
+        ") — flattened and locked until you clear the lock in its settings";
+      at.appendChild(t)}
+    else if(a.stop)at.appendChild(el("span","tag bad",a.stop.toUpperCase()));
     if(a.status&&a.status!=="Connected")at.appendChild(el("span","tag bad",a.status.toUpperCase()));
     if(!a.managed){
       const hb=btn(a.hidden?"Unhide":"Hide","tiny ghost",()=>api("/api/hide_account",
@@ -21345,6 +21838,50 @@ function accountModal(a){
        stop:sv.value,stop_mode:sm.value})));
     m.appendChild(L1);
 
+    /* Account max loss: a floor under the balance that outlives the
+       session. Reaching it flattens the account and locks it until the
+       lock is cleared here. */
+    const ML=el("div","fieldset");const ml=a.max_loss||null;
+    ML.appendChild(el("label",null,"Account max loss (not reset each session)"));
+    const mk=pickGroup(ML,[{label:"OFF",value:"off"},{label:"FIXED",value:"fixed"},
+      {label:"TRAIL EOD",value:"eod"},{label:"TRAIL INTRADAY",value:"intraday"}],
+      ml?ml.kind:"off",v=>{tsw.style.display=(v==="eod"||v==="intraday")?"":"none"});
+    const usd=v=>"$"+Number(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+    ML.appendChild(el("div","sub","FIXED: floor = starting balance − max loss, never moves. "+
+      "TRAIL EOD: the floor rises with the highest end-of-session balance. TRAIL INTRADAY: "+
+      "it rises with the highest balance seen, open profit included. Deposits and withdrawals "+
+      "SocketTrader detects move the floor with them."));
+    const mamt=numField(ML,"Max loss ($, how far the balance may fall)",ml?ml.amount:"");
+    const mstart=numField(ML,"Starting balance (blank = current balance)",ml?ml.start:"");
+    const tsw=el("div");ML.appendChild(tsw);
+    const mtrail=numField(tsw,"Trailing stops at balance (blank = keeps trailing)",
+      ml&&ml.trail_stop!=null?ml.trail_stop:"");
+    tsw.appendChild(el("div","sub","Topstep: the starting balance. Apex: starting balance + $100."));
+    tsw.style.display=(ml&&ml.kind!=="fixed")?"":"none";
+    if(ml){
+      const line=el("div","sub");
+      line.textContent="Floor now "+usd(ml.floor)+
+        (ml.equity!=null?" · balance "+usd(ml.equity)+(ml.open_counted?" (open P&L counted)":" (cash; open P&L not streamed)")+
+         " · "+usd(Math.max(ml.room,0))+" above it":"")+
+        (ml.kind!=="fixed"?" · peak "+usd(ml.peak):"");
+      ML.appendChild(line)}
+    if(ml&&ml.hit){
+      const h=el("div","sub");h.style.color="var(--red)";
+      h.textContent="⛔ LOCKED — hit "+(ml.hit.session||"")+" at "+usd(ml.hit.equity)+
+        " (floor "+usd(ml.hit.floor)+"). No entries until the lock is cleared.";
+      ML.appendChild(h);
+      ML.appendChild(btn("CLEAR MAX-LOSS LOCK","wide sm danger",()=>{
+        if(confirm("Clear "+a.name+"'s max-loss lock?\n\nIt trades again from the next signal. "+
+          "If its balance is still at or under the floor it locks again within seconds — "+
+          "change the limit first if that is not what you want."))
+          api("/api/max_loss",{account:a.name,clear_lock:true}).then(closeModal)}))}
+    ML.appendChild(btn("SAVE MAX LOSS","wide sm",()=>{
+      if(mk.value==="off"&&ml&&!confirm("Switch "+a.name+"'s max loss off"+
+        (ml.hit?" (and lift its lock)":"")+"?"))return;
+      api("/api/max_loss",{account:a.name,kind:mk.value,amount:mk.value==="off"?0:mamt.value,
+        start:mstart.value,trail_stop:mtrail.value}).then(closeModal)}));
+    m.appendChild(ML);
+
     const P=el("div","fieldset");
     P.appendChild(el("label",null,"Symbols this account trades (none = all)"));
     const allowed=(prof.symbols_allowed||[]).slice();
@@ -21429,6 +21966,7 @@ function accountModal(a){
       if("max_contracts"in r)b.push("cap "+r.max_contracts);
       if("delay_ms"in r)b.push("delay "+r.delay_ms+"ms");
       if("stagger_entries"in r)b.push("stagger "+r.stagger_entries);
+      if("max_trades"in r)b.push(r.max_trades?"max "+r.max_trades+" trades/session":"no trade cap");
       if(r.atm!=null)b.push("ATM "+(r.atm||"session"));
       if(r.reset_verify)b.push("reset verify "+r.reset_verify);
       if(r.ai)b.push("AI:"+(r.ai.provider||"on"));
@@ -21525,6 +22063,16 @@ function accountModal(a){
         numSet(optNumField(B,"Stagger tranches (1 = off)",
           "stagger_entries"in r?r.stagger_entries:null),
           "stagger_entries",v=>parseInt(v,10));
+        numSet(optNumField(B,"Max trades per session, each strategy (0 = no cap)",
+          "max_trades"in r?r.max_trades:null),"max_trades",v=>parseInt(v,10));
+        {const tc=(S.trade_counts||{})[a.name]||{};
+         const got=(r.strategies||[]).map(n=>{
+           const k=(""+n).toLowerCase().replace(/[^a-z0-9]/g,"");
+           return n+" "+(tc[k]||0)}).join(" · ");
+         B.appendChild(el("div","sub","Each strategy this rule covers counts its own entries "+
+           "(a staggered entry counts once; one NinjaTrader rejects does not count). "+
+           "Back to 0 at 4:20 PM ET. Over the cap, entries are skipped; exits always go through."+
+           (got?" This session: "+got+".":"")))}
         B.appendChild(el("label",null,"ATM override"));
         const at2=el("select");
         const oi=el("option",null,"inherit");oi.value="__inh";at2.appendChild(oi);

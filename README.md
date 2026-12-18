@@ -399,6 +399,7 @@ Each account has a **default rule** plus optional **scoped rules** keyed by symb
 | **Direction** | `invert` fades the signal — BUY↔SELL flipped. Non-market entries are skipped (their price levels are for the other side) and publisher `CHANGE` orders are dropped; the account's own ATM template manages its stops |
 | **Entry delay** | Fixed ms + optional random jitter before entries fire |
 | **Stagger** | Split each entry into up to 10 tranches at an interval (5 contracts in 3 tranches → 2/2/1). Tranche order ids get unique `~T2`, `~T3`… suffixes, and publisher exits (`CLOSESTRATEGY` / `CANCEL` / `CHANGE`) are fanned out to every tranche |
+| **Max trades** | Most entries the account takes on **each** strategy the rule covers per session (`0` = no cap). The count starts at 0 at the 4:20 PM ET session reset and survives a restart. An entry counts once it is written to NinjaTrader: a staggered entry counts once, and one NinjaTrader rejects gives its count back. Skipped and gated signals never count, nor do your own manual trades. Over the cap the entry is skipped (`max trades: 3/3 this session on …` in the log); a reversal is downgraded to a close, so exits always go through. A delayed or staggered entry is checked again when it writes. On the default rule it caps every strategy, each with its own count |
 | **ATM override** | A different ATM template for this account — e.g. a micro-sized stop template for a micro account |
 | **Reset verify** | How an opposite-direction entry flips a standing position on the same market. A **filled, quiet** position flips as one NinjaTrader `REVERSEPOSITION`: NinjaTrader cancels the old bracket, submits the close and the new entry together, and submits the new ATM's bracket **before the new position exists**. A standing entry that may still be in flight takes the sequenced path instead — one close, **proof** NinjaTrader shows the market flat, then the entry, and **no entry without that proof**. `inherit` follows the global toggle (default **on**); `off` keeps the legacy fixed 1.5 s settle on the sequenced path (not recommended — the entry can net against a close NinjaTrader has not filled) |
 | **AI gate** | Ask an AI to approve, veto, or shrink each entry (below) |
@@ -707,6 +708,24 @@ A **floor** for your session P&L. Triggers when P&L drops to or below this value
 
 A **profit goal** for the session (positive dollar amount). Triggers when session P&L reaches or exceeds this value. Set to `0` to disable.
 
+### Account Max Loss
+
+The session stop resets at 4:20 PM. An **account max loss** does not: it is a floor under the account's balance, like a prop firm's maximum loss limit. When the account reaches it, SocketTrader flattens the account and **locks** it. The lock lasts through every session after and through restarts, until you clear it in the account's settings on the web page.
+
+| Kind | Floor |
+|------|-------|
+| **Fixed** | starting balance − max loss; it never moves |
+| **Trailing (end of session)** | follows the highest finished-session close up, max loss below it (Topstep's Maximum Loss Limit) |
+| **Trailing (intraday)** | follows the highest balance seen, open profit included, max loss below it (Apex's trailing threshold) |
+
+- The **starting balance** defaults to the balance when you save; enter the account size instead for a prop account.
+- **Trailing stops at** caps how high a trailing floor can go: the starting balance for Topstep, the starting balance + $100 for Apex. Leave it blank to keep trailing.
+- The floor is judged on **equity** (cash + open P&L) while the bridge AddOn streams it, on cash otherwise. The settings show which.
+- Deposits and withdrawals SocketTrader has identified move the floor with them: money moved is not trading.
+- Changing only the amount or the trailing stop keeps the floor's history. A new kind or starting balance starts it over.
+- Clearing the lock re-arms the limit, so an account still at or under its floor locks again within seconds. Raise the limit first if you mean to trade it.
+- Saved in `.voidorigin_config.json` under `account_max_loss`, apart from the session limits.
+
 ### Soft vs Hard Mode
 
 Each limit (target and stop) can independently be set to **soft** or **hard** mode:
@@ -864,6 +883,8 @@ Settings persist in `.voidorigin_config.json` in the [data home](#where-your-dat
 | `max_signal_contracts` | Largest quantity one signal may carry (default **25**; `0` = no cap). A larger entry is rejected and shown as `REJECTED`, whatever the server sent; per-account sizing and a profile's `max_contracts` apply after it |
 | `allowed_roots` | When set (e.g. `["NQ", "MNQ"]`), the only markets an entry may trade — anything else is rejected. Closes are never blocked. Unset = any market |
 | `account_limits` | Per-account risk management settings |
+| `account_max_loss` | Per-account max loss (see [Account Max Loss](#account-max-loss)): `amount`, `kind` (`fixed` / `eod` / `intraday`), `start`, optional `trail_stop`; SocketTrader keeps `since`, `peak` and, once it is hit, `hit` (the lock) |
+| `trade_counts` | This session's entries per account and strategy, for the scoped rules' **Max trades** (auto-maintained) |
 | `account_profiles` | Per-account trade profiles — allowed-symbols filter (`symbols_allowed`), size, contracts, direction, delay, stagger, ATM override, AI gate, the prop-firm flag (`prop`, `prop_firm`, `prop_flat_et`, `prop_cutoff_et` — see [Prop Firm Mode](#prop-firm-mode)), and `close_before_open` for one-position-at-a-time entries without prop's time rules |
 | `strategy_symbols` | Global strategy → symbol filter, e.g. `{ "GoldStrat": ["GC"] }` — a listed publisher strategy only **enters** trades on its listed markets, on every account (see [Global Strategy → Symbol Filter](#global-strategy--symbol-filter)) |
 | `strategies_seen` | Publisher strategy names seen on the wire (auto-maintained, capped at 20) — feeds the clickable strategy pickers so filters survive a restart without retyping |
