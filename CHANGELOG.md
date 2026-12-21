@@ -1,6 +1,32 @@
 # Changelog
 
-## 1.0.6rc2 — 2026-12-17 (pre-release)
+## 1.0.6rc2 — 2026-12-18 (pre-release)
+
+### New: max trades per session on a strategy
+A scoped rule (or the account default) takes a **Max trades** value: the
+most entries the account takes on each strategy the rule covers in one
+session, counted from the 4:20 PM ET reset. An entry counts once it is
+written to NinjaTrader; a staggered entry counts once; one NinjaTrader
+rejects gives its count back; skipped or gated signals and manual trades
+never count. Over the cap the entry is skipped with the reason in the
+log, a reversal becomes a close, and exits always go through. A delayed
+or staggered entry is checked again when it writes. Counts survive a
+restart and show under the rule in the web editor; the terminal rule
+editor has it as item 10 (a scoped rule's Scope moved to 11).
+
+### New: account max loss
+A floor under an account's balance that, unlike the session stop, does
+not reset: **fixed** (starting balance − amount), **trailing end of
+session** (follows the best finished-session close, like Topstep's
+Maximum Loss Limit) or **trailing intraday** (follows the highest
+balance, open profit included, like Apex's trailing threshold), with an
+optional balance where the trailing stops. Judged on equity while the
+bridge AddOn streams it, on cash otherwise; deposits and withdrawals
+SocketTrader has identified move the floor with them. At the floor the
+account is flattened and locked — through every later session and
+through restarts — until the lock is cleared in its settings; the grid
+shows MAX LOSS. Set in the account's settings on the web page (Account
+max loss), saved apart from the session limits.
 
 ### OUT OF SYNC no longer flags accounts that are not meant to trade a strategy
 - **Cause.** "In sync" compared each follower's positions with the
@@ -72,10 +98,58 @@ was wrong three ways:
   at the top. This build: the guard holds, NQ-MacroZoneB closes through
   its own close, NQ-Cooldown enters SimTEST once it is flat and keeps
   Sim101's short with its stop; no plain close is written.
-- Known, not changed here: when one strategy's exit and another's entry
-  fill within about a second on one account, the entry's commission
-  ($2.18 on NQ) can land on the exit's row. Totals are right; the two
-  rows differ by that commission. Same in 1.0.6rc1.
+
+### Each trade's commission stays on its own row
+NinjaTrader moves an account's realized P&L the moment a fill books; the
+fill's own log line reaches SocketTrader up to a few seconds later. When
+one trade's exit and the next trade's entry filled close together on an
+account, a commission — sometimes a whole trade's money — landed on the
+row beside it. Totals were right; the rows were not:
+- **The next entry's fee on the exit.** The exit's money and the entry's
+  $2.18 reached the snapshot together and the entry's line came after
+  the 2.5 s hold, so the exit paid it: −$6.54 and −$2.18 for two $4.36
+  scratches. A move that is a whole number of commissions more than the
+  rows owe is now held for that entry and parked on it when its line
+  arrives.
+- **No rate, ever, on an account trading back to back.** The rate was
+  learned only from an entry's fee arriving with no exit row waiting —
+  which never happens when every entry follows an exit within seconds —
+  and with no rate the next entry's fee could not be taken back out of a
+  move. It is now also read off the snapshot (flat to held with
+  realized down by a fee, twice to the cent), off a round trip whose
+  money nothing else can be in, and solved from a move at one rate per
+  contract. A rate is followed when it changes by up to a quarter, never
+  re-taught from a dip of two fees.
+- **A later trade's money paid to the row that was waiting.** With the
+  log behind, every move the snapshot had was paid to the row waiting,
+  whenever the lots and the snapshot happened to show the same size (an
+  exit not read yet, the next entry's position already up): −$18.72 on a
+  −$9.36 trade, the trades after it short to match. With the rate known,
+  the moves are now taken in the order they came, up to exactly what the
+  waiting rows are owed; what comes after waits for its own row or entry.
+- **Lots dropped while a line was only late.** The 6 s allowed for a
+  line to reach the log ran from the first disagreement, however many
+  fills came after it, so an account trading every few seconds was
+  re-seeded from the snapshot mid-stream; the late line then opened a
+  phantom position and every later row paired an entry with the exit
+  before it — $0.00 trades carrying only fees, twelve in a row. The
+  allowance now starts again whenever a fill moves either side.
+- **A rise parked as a commission.** A dip with an exit's money inside
+  it (−$2.18, +$2.82, −$2.18) was parked on an open lot as its fee, and
+  taught as the rate. Only dips are parked, and where the rate is known
+  only the size of those entries' fees.
+- **Late money written over.** A fee that settled late onto a row still
+  waiting for its own money vanished when that money came, and turned up
+  at the settle-up on the day's last trade. It now stays with the row.
+- **Tested** end to end against a simulated NinjaTrader: three accounts,
+  24 trades each, every entry 0.2–3 s after the previous exit, on a
+  fresh install (no rate known). Before: 18 of 72 rows $2.18 out with the
+  log on time; 47–52 of 72 wrong and 16–19 flagged with the log up to
+  4 s behind. This build: fill for fill in all 11 runs (seven seeds, log
+  on time and 4 s behind, one-sided and both ways, four sessions at once
+  on two CPUs), nothing flagged. The other end-to-end runs (stacked
+  strategies, flips, expiry, the 12:05 burst, random sessions, max
+  trades and max loss) still match fill for fill.
 
 ### Resetting NinjaTrader's trade history no longer adds "unobserved fill" rows
 - **Cause.** 2026-12-11 03:33:53: the trade history was reset mid-session.

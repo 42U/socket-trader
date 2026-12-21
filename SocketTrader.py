@@ -890,12 +890,14 @@ def reset_session_pnl():
     _no_baseline_warned.clear()
     session_contracts.clear()
     account_stops.clear()
+    _max_loss_locked.clear()
     soft_stopped = False
     hard_stopped = False
     signal_count = 0
     _clear_positive_stops()
     set_session_state("ready")
     clear_saved_session()
+    _max_loss_reapply_locks()        # a max loss outlives the session
 
 
 # ---------- Input sanitization / validation ----------
@@ -2072,6 +2074,7 @@ DEFAULT_RULE = {
     "reset_verify": "inherit",  # inherit (global) | on | off — wait for PROOF the
                                 # standing position cleared before an opposite-
                                 # direction reset entry, instead of a blind settle
+    "max_trades": 0,            # entries per strategy per session (4:20 PM ET reset); 0 = no cap
 }
 
 RULE_CLAMPS = {
@@ -2081,6 +2084,7 @@ RULE_CLAMPS = {
     "delay_jitter_ms": (0, 600_000),
     "stagger_entries": (1, 10),
     "stagger_interval_ms": (0, 600_000),
+    "max_trades": (0, 1000),
 }
 
 account_profiles: dict[str, dict] = {}   # account -> {"default": rule, "rules": [rule...]}
@@ -2170,7 +2174,7 @@ def _coerce_rule(raw: dict, scoped: bool = False) -> dict:
         except (TypeError, ValueError):
             pass
     for key in ("max_contracts", "delay_ms", "delay_jitter_ms",
-                "stagger_entries", "stagger_interval_ms"):
+                "stagger_entries", "stagger_interval_ms", "max_trades"):
         if key in raw:
             try:
                 lo, hi = RULE_CLAMPS[key]
@@ -2891,6 +2895,8 @@ def describe_profile(prof: dict | None) -> str:
         bits.append(f"delay {base['delay_ms']}{jit}ms")
     if base["stagger_entries"] > 1:
         bits.append(f"{base['stagger_entries']}×{base['stagger_interval_ms']}ms")
+    if base["max_trades"]:
+        bits.append(f"≤{base['max_trades']} trades/session each strategy")
     if base["atm"]:
         bits.append(f"ATM:{base['atm']}")
     if base["ai"]:
@@ -3356,6 +3362,17 @@ def plan_signal_legs(signal_text: str, pub_strategy: str = "",
                             f"inherited from the leader's rule for {pub_strategy or 'this signal'}")
             rule["direction"] = leader_direction
         final, skip_reason, meta = transform_signal_for_account(canonical, account, rule)
+        if final is not None and not manual:
+            fcmd = final.split(";", 1)[0].strip().upper()
+            capped = (_trade_cap_reason(account, rule, pub_strategy or (envelope or {}).get("strategy", ""))
+                      if fcmd in ("PLACE", "REVERSEPOSITION") else None)
+            if capped and fcmd == "PLACE":
+                final, skip_reason = None, capped
+            elif capped:
+                fp = final.split(";")
+                final = f"CLOSEPOSITION;{fp[1] if len(fp) > 1 else ''};{fp[2] if len(fp) > 2 else ''};;;;;;;;;;"
+                meta["note"] = f"downgraded to CLOSEPOSITION ({capped})"
+                logger.info(f"TRADE CAP  account={account}  reversal downgraded to a close — {capped}")
         if final is None:
             skipped.append((account, skip_reason or "skipped"))
             logger.info(f"LEG SKIPPED  account={account}  reason={skip_reason}  signal={canonical}")
@@ -3680,6 +3697,125 @@ def _note_contract(signal_text: str):
     parts = signal_text.split(";")
     if len(parts) >= 3 and parts[2] and len(session_contracts) < MAX_SESSION_CONTRACTS:
         session_contracts.add(parts[2])
+
+
+# ---------- Max trades per session, per strategy ----------
+# A rule's `max_trades` caps how many entries an account takes on EACH
+# publisher strategy the rule covers in one session (4:20 PM ET to 4:20 PM
+# ET, the session P&L's own boundary). An entry counts once it is written
+# to NinjaTrader — staggered tranches and a reversal's one file count once,
+# by the entry's strategy id — and is handed back if NinjaTrader's log shows
+# that entry rejected. Skipped and gated signals never count. Exits are
+# never capped: a reversal over the cap still closes what stands. Counts
+# live in config ("trade_counts") so a restart mid-session keeps them.
+
+_trade_counts: dict[str, dict[str, list[str]]] = {}   # account -> {strategy key -> entry ids}
+_trade_counts_session = ""
+_trade_counts_loaded = False
+
+
+def _trade_session() -> str:
+    """The session a count belongs to: the session id (its close date), or
+    the ET calendar date outside session hours."""
+    return get_session_id() or datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def _trade_strategy_key(name: str) -> str:
+    """One strategy, however the wire spells it: 'NQ-MacroZoneB' and
+    'nq_macrozoneb' count together; 'ES-ChopFade' and 'NQ-ChopFade' do not."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _trade_entry_id(sid: str) -> str:
+    """An entry's own id, tranche suffix off: tranches of one entry count once."""
+    return re.sub(r"~T\d+$", "", (sid or "").strip())
+
+
+def _trades_current() -> dict[str, dict[str, list[str]]]:
+    """This session's counts, loaded once from config and emptied when the
+    session turns over."""
+    global _trade_counts, _trade_counts_session, _trade_counts_loaded
+    sess = _trade_session()
+    if not _trade_counts_loaded:
+        _trade_counts_loaded = True
+        saved = load_config().get("trade_counts")
+        if isinstance(saved, dict) and saved.get("session") == sess:
+            for acct, by in (saved.get("counts") or {}).items():
+                if isinstance(by, dict):
+                    _trade_counts[str(acct)] = {
+                        str(k): [str(x) for x in v if str(x)]
+                        for k, v in by.items() if isinstance(v, list)}
+        _trade_counts_session = sess
+    if _trade_counts_session != sess:
+        if _trade_counts:
+            logger.info(f"TRADE CAP  new session {sess} — every strategy's count back to 0")
+        _trade_counts = {}
+        _trade_counts_session = sess
+    return _trade_counts
+
+
+def _trades_save():
+    cfg = load_config()
+    cfg["trade_counts"] = {"session": _trade_counts_session, "counts": _trade_counts}
+    save_config(cfg)
+
+
+def trades_taken(account: str, strategy: str) -> int:
+    """Entries this account took on this strategy this session."""
+    key = _trade_strategy_key(strategy)
+    return len(_trades_current().get(account, {}).get(key, [])) if key else 0
+
+
+def _trade_cap_reason(account: str, rule: dict, strategy: str) -> str | None:
+    """Why this account may take no more entries on this strategy this
+    session, or None. No cap, or no strategy name to count by: None."""
+    cap = int(rule.get("max_trades") or 0)
+    key = _trade_strategy_key(strategy)
+    if cap <= 0 or not key:
+        return None
+    n = trades_taken(account, strategy)
+    if n < cap:
+        return None
+    return f"max trades: {n}/{cap} this session on {strategy}"
+
+
+def _trade_cap_note(account: str, strategy: str, sid: str):
+    """One entry written for this account and strategy: counted, once."""
+    key, eid = _trade_strategy_key(strategy), _trade_entry_id(sid)
+    if not key or not eid:
+        return
+    ids = _trades_current().setdefault(account, {}).setdefault(key, [])
+    if eid in ids:
+        return
+    ids.append(eid)
+    _trades_save()
+
+
+def _trade_cap_release(account: str, sid: str):
+    """NinjaTrader rejected this entry: it never traded, so it gives its
+    count back."""
+    eid = _trade_entry_id(sid)
+    if not eid:
+        return
+    for key, ids in _trades_current().get(account, {}).items():
+        if eid in ids:
+            ids.remove(eid)
+            _trades_save()
+            logger.info(f"TRADE CAP  account={account}  entry {eid} rejected by NinjaTrader — "
+                        f"not counted ({len(ids)} now on {key})")
+            return
+
+
+def _plan_trade_cap(plan: dict) -> str | None:
+    """_trade_cap_reason for one planned leg (its account, rule, strategy)."""
+    ident = plan.get("strat_ident") or ("", "")
+    return _trade_cap_reason(plan["account"], plan["rule"], ident[1] or ident[0])
+
+
+def trade_counts_view() -> dict[str, dict[str, int]]:
+    """Every account's counts this session, for the web UI."""
+    return {a: {k: len(v) for k, v in by.items() if v}
+            for a, by in _trades_current().items()}
 
 
 def account_role(account: str) -> str:
@@ -4155,6 +4291,8 @@ def _ledger_note_file(plan: dict, sig: str):
     if cmd in ("PLACE", "REVERSEPOSITION") and len(parts) >= 13:
         _ledger_note_entry(account, parts[2], parts[3], parts[4], ident,
                            parts[12], reset=(cmd == "REVERSEPOSITION"))
+        if not plan.get("manual"):
+            _trade_cap_note(account, ident[1] or ident[0], parts[12])
         # The leg's part in the signal, for the trade log: the leader's
         # own entry carries no mark, a follower's is a copy of it, and a
         # round-robin pick is the rotation's one draw.
@@ -5856,6 +5994,13 @@ async def execute_plans(plans: list[dict], sig_id: str | None = None) -> list[st
             task.add_done_callback(_leg_tasks.discard)
             continue
         account = plan["account"]
+        if plan["command"] == "PLACE" and not plan.get("manual"):
+            capped = _plan_trade_cap(plan)      # a signal planned while another was being written
+            if capped:
+                logger.info(f"LEG SKIPPED  account={account}  reason={capped}  signal={plan['signal']}")
+                if plan.get("rr_pick"):
+                    _rr_return(account)
+                continue
         wrote_any = False
         for sig in plan["files"]:
             try:
@@ -6038,6 +6183,11 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
         reason = _leg_blocked(account, manual, role)
         if not reason and plan.get("expiry") and time.time() >= plan["expiry"]:
             reason = f"signal expired {_expiry_clock(plan['expiry'])}"     # a delay, an AI gate or a stagger outlived it
+        if not reason and i == 0 and not manual:
+            # Another entry on this strategy may have been written while
+            # this one waited on its delay or gate — and a capped entry
+            # must not reset the account on its way out.
+            reason = _plan_trade_cap(plan)
         if reason:
             logger.info(f"LEG ABORTED  account={account}  at tranche {i + 1}/{len(tranches)}  reason={reason}")
             break
@@ -6073,6 +6223,14 @@ async def _write_entry_tranches(plan: dict, tranches: list[int],
                     if not flat:
                         _reset_not_placed(account, plan["instrument"])
                         break
+        if first and not manual:
+            # Checked again with nothing awaited between here and the count
+            # (_ledger_note_file): two legs that both waited — on NinjaTrader's
+            # position read, on a reset — cannot both pass a cap of one.
+            capped = _plan_trade_cap(plan)
+            if capped:
+                logger.info(f"LEG ABORTED  account={account}  at tranche 1/{len(tranches)}  reason={capped}")
+                break
         path = write_signal_to_file(sig)
         if not path:
             logger.error(f"LEG WRITE FAIL  account={account}  tranche={i + 1}  signal={sig}")
@@ -10135,7 +10293,7 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
                   3: ("qty_mode", "qty_value", "max_contracts"),
                   4: ("direction",), 5: ("delay_ms", "delay_jitter_ms"),
                   6: ("stagger_entries", "stagger_interval_ms"),
-                  7: ("atm",), 8: ("ai",), 9: ("reset_verify",)}
+                  7: ("atm",), 8: ("ai",), 9: ("reset_verify",), 10: ("max_trades",)}
     while True:
         eff = {**DEFAULT_RULE, **{k: v for k, v in rule.items() if k in DEFAULT_RULE}}
 
@@ -10153,6 +10311,8 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
             f" · cap {eff['max_contracts']}" if eff["max_contracts"] else "")
         ai = eff["ai"]
         ai_label = "off" if not ai else f"{ai['provider']} · {ai['model'] or 'default'}"
+        trades_label = (f"{eff['max_trades']} per session, each strategy"
+                        if eff["max_trades"] else "no cap")
         rv_label = {"on": "on — wait for proof flat",
                     "off": "off — blind settle",
                     "inherit": "inherit (global)"}.get(eff["reset_verify"], eff["reset_verify"])
@@ -10166,11 +10326,12 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
             f"7.{mark('atm')} ATM override  {eff['atm'] or 'inherit'}",
             f"8.{mark('ai')} AI gate       {ai_label}",
             f"9.{mark('reset_verify')} Reset verify  {rv_label}",
+            f"10.{mark('max_trades')}Max trades    {trades_label}",
         ]
         if scoped:
             scope = (f"{', '.join(rule.get('symbols', [])) or 'any symbol'} · "
                      f"{', '.join(rule.get('strategies', [])) or 'any strategy'}")
-            lines.append(f"10. Scope         {scope[:40]}")
+            lines.append(f"11. Scope         {scope[:40]}")
         _prof_box(title, lines, [
             "* = set here · number = edit · -number = reset field",
             "Exits are never blocked, delayed, or AI-gated.",
@@ -10275,7 +10436,11 @@ async def _edit_rule_menu(rule: dict, title: str, scoped: bool):
                 rule["reset_verify"] = "off"
             elif raw_v:
                 print(Fore.YELLOW + "  ⚠  Unknown — unchanged." + Style.RESET_ALL)
-        elif n == 10 and scoped:
+        elif n == 10:
+            rule["max_trades"] = await _ask_int(
+                "MAX TRADES per session, each strategy (0 = no cap)", eff["max_trades"],
+                *RULE_CLAMPS["max_trades"])
+        elif n == 11 and scoped:
             await _edit_rule_scope(rule)
 
 
@@ -11763,6 +11928,213 @@ def set_account_limits(account: str, target: float, target_mode: str, stop: floa
     return save_config(cfg)
 
 
+# ---------- Account max loss ----------
+# The session stop resets every 4:20 PM. An account's MAX LOSS does not: it
+# is a floor under the account's balance, the way a prop firm's maximum loss
+# limit is, and an account that reaches it is flattened and LOCKED — every
+# session after, and through restarts — until the trader clears the lock.
+#   fixed     floor = starting balance − amount; it never moves.
+#   eod       the floor follows the highest finished-session close up
+#             (Topstep's Maximum Loss Limit).
+#   intraday  the floor follows the highest balance seen, open P&L
+#             included (Apex's trailing threshold).
+# A trailing floor stops rising at `trail_stop` when one is set (Topstep:
+# the starting balance; Apex: starting balance + $100). Measured on equity
+# — cash plus open P&L — whenever the AddOn streams it, cash alone
+# otherwise. Money SocketTrader has identified as a deposit or withdrawal
+# moves the floor with it (it is not trading). Stored apart from the
+# session limits (config "account_max_loss"), so saving those never
+# touches it.
+
+MAX_LOSS_KINDS = ("fixed", "eod", "intraday")
+MAX_LOSS_KIND_LABEL = {"fixed": "fixed floor", "eod": "trailing (end of session)",
+                       "intraday": "trailing (intraday)"}
+MAX_LOSS_PEAK_SAVE_S = 15.0     # an intraday peak is written at most this often
+_max_loss_peak_saved: dict[str, float] = {}   # account -> monotonic stamp of the last peak write
+_max_loss_locked: set[str] = set()            # accounts whose account_stops entry is the max loss's
+
+
+def _finite(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def get_max_loss(account: str) -> dict | None:
+    """One account's max-loss setting, typed, or None when it has none."""
+    raw = config_get_sub("account_max_loss", account)
+    if not isinstance(raw, dict):
+        return None
+    amount = _finite(raw.get("amount")) or 0.0
+    start = _finite(raw.get("start"))
+    if amount <= 0 or start is None or start <= 0:
+        return None
+    kind = str(raw.get("kind") or "fixed").strip().lower()
+    hit = raw.get("hit")
+    return {
+        "amount": round(amount, 2),
+        "kind": kind if kind in MAX_LOSS_KINDS else "fixed",
+        "start": round(start, 2),
+        "trail_stop": _finite(raw.get("trail_stop")),
+        "since": str(raw.get("since") or ""),
+        "adj0": _finite(raw.get("adj0")) or 0.0,
+        "peak": _finite(raw.get("peak")),
+        "hit": hit if isinstance(hit, dict) else None,
+    }
+
+
+def _max_loss_write(account: str, rec: dict | None) -> bool:
+    cfg = load_config()
+    book = cfg.get("account_max_loss")
+    if not isinstance(book, dict):
+        book = {}
+    if rec is None:
+        book.pop(account, None)
+    else:
+        book[account] = rec
+    cfg["account_max_loss"] = book
+    return save_config(cfg)
+
+
+def _max_loss_update(account: str, **changes) -> bool:
+    cfg = load_config()
+    book = cfg.get("account_max_loss")
+    rec = book.get(account) if isinstance(book, dict) else None
+    if not isinstance(rec, dict):
+        return False
+    rec.update(changes)
+    return save_config(cfg)
+
+
+def _max_loss_session() -> str:
+    return get_session_id() or datetime.now(ET).strftime("%Y-%m-%d")
+
+
+def _max_loss_day_adj(account: str, session: str) -> float:
+    """Transfers SocketTrader has identified on this account in one session
+    (the P&L record's own `adj`)."""
+    with _pnl_lock:
+        days = _pnl_days(session[:7])
+        a = ((days.get(session) or {}).get("accounts") or {}).get(account)
+    return (_finite(a.get("adj")) or 0.0) if isinstance(a, dict) else 0.0
+
+
+def _max_loss_history(account: str, since: str, adj0: float,
+                      current: str) -> tuple[float, list[float]]:
+    """(money moved in or out since the limit was set, the trading-balance
+    close of every finished session since) from the P&L records — the
+    trading balance being the balance less those transfers."""
+    months = sorted({m for m in _pnl_months() if m >= since[:7]} | {current[:7]})
+    moved, closes = 0.0, []
+    with _pnl_lock:
+        for month in months:
+            days = _pnl_days(month)
+            for date in sorted(days):
+                if not date.startswith(month + "-") or date < since or date > current:
+                    continue
+                a = ((days[date] or {}).get("accounts") or {}).get(account)
+                if not isinstance(a, dict):
+                    continue
+                adj = _finite(a.get("adj")) or 0.0
+                if date == since:
+                    adj -= adj0           # moved before the limit was set: inside its start
+                moved += adj
+                last = _finite(a.get("last"))
+                if date < current and last is not None:
+                    closes.append(last - moved)
+    return round(moved, 2), closes
+
+
+def _max_loss_equity(account: str) -> tuple[float | None, bool]:
+    """(the account's balance to judge, whether it counts open P&L): the
+    AddOn's equity when it is streaming, NinjaTrader's cash otherwise."""
+    book = _bridge_book
+    if _bridge_fresh() and book:
+        eq = (book["accounts"].get(account) or {}).get("equity")
+        if eq is not None and abs(eq) > BALANCE_ZERO_EPS and account not in _balance_suspect_since:
+            return float(eq), True
+    cur = session_current_balances.get(account)
+    if cur is None or account in _balance_suspect_since:
+        return None, False
+    return float(cur), account == active_account and _live_bridge_connected
+
+
+def max_loss_status(account: str) -> dict | None:
+    """Where an account stands against its max loss, or None without one:
+    kind, amount, starting balance, the peak the floor trails, the floor
+    and the room left (both in real balance terms), the balance judged and
+    whether it counts open P&L, and the lock when it was hit."""
+    ml = get_max_loss(account)
+    if not ml:
+        return None
+    cur = _max_loss_session()
+    moved, closes = _max_loss_history(account, ml["since"] or cur, ml["adj0"], cur)
+    eq, with_open = _max_loss_equity(account)
+    start, amount = ml["start"], ml["amount"]
+    eq_tb = (eq - moved) if eq is not None else None
+    if ml["kind"] == "fixed":
+        peak = start
+    elif ml["kind"] == "eod":
+        peak = max([start] + closes)
+    else:
+        peak = max([start, ml["peak"] or start] + closes + ([eq_tb] if eq_tb is not None else []))
+    floor = peak - amount
+    if ml["kind"] != "fixed" and ml["trail_stop"] is not None:
+        floor = min(floor, ml["trail_stop"])
+    floor = max(floor, start - amount)
+    return {
+        "kind": ml["kind"], "amount": amount, "start": start, "trail_stop": ml["trail_stop"],
+        "peak": round(peak, 2), "floor": round(floor + moved, 2), "moved": moved,
+        "equity": None if eq is None else round(eq, 2), "open_counted": with_open,
+        "room": None if eq is None else round(eq_tb - floor, 2),
+        "since": ml["since"], "hit": ml["hit"],
+    }
+
+
+async def _max_loss_check(account: str):
+    """One account against its max loss (balance_monitor, every poll):
+    keep an intraday peak, and at or under the floor flatten and lock."""
+    st = max_loss_status(account)
+    if not st or st["hit"] or st["equity"] is None:
+        return
+    if st["kind"] == "intraday":
+        ml = get_max_loss(account) or {}
+        if st["peak"] > (ml.get("peak") or st["start"]) + 0.005:
+            now = time.monotonic()
+            if now - _max_loss_peak_saved.get(account, 0.0) >= MAX_LOSS_PEAK_SAVE_S:
+                _max_loss_peak_saved[account] = now
+                _max_loss_update(account, peak=st["peak"])
+    if st["room"] > 0.005:
+        return
+    hit = {"ts": time.time(), "session": _max_loss_session(), "equity": st["equity"],
+           "floor": st["floor"], "kind": st["kind"]}
+    _max_loss_update(account, hit=hit,
+                     **({"peak": st["peak"]} if st["kind"] == "intraday" else {}))
+    _max_loss_locked.add(account)
+    logger.warning(
+        f"ACCOUNT MAX LOSS  account={account}  balance=${st['equity']:,.2f}"
+        f"{' (open P&L counted)' if st['open_counted'] else ' (cash)'}  floor=${st['floor']:,.2f}  "
+        f"{MAX_LOSS_KIND_LABEL[st['kind']]} ${st['amount']:,.2f} from ${st['start']:,.2f}"
+        f" (peak ${st['peak']:,.2f})  — flattened and locked until the lock is cleared")
+    await _trip_account(account, "hard", "max_loss",
+                        st["equity"] - st["moved"] - st["start"], st["floor"] - st["moved"] - st["start"])
+
+
+def _max_loss_reapply_locks():
+    """Every account that hit its max loss stays out of every session until
+    the trader clears it — the session reset and a restart included."""
+    book = load_config().get("account_max_loss")
+    for account, rec in (book.items() if isinstance(book, dict) else ()):
+        if isinstance(rec, dict) and isinstance(rec.get("hit"), dict) and account not in account_stops:
+            account_stops[account] = "hard"
+            _max_loss_locked.add(account)
+            logger.info(f"ACCOUNT MAX LOSS  {account} stays locked (hit "
+                        f"{rec['hit'].get('session', '?')}) — clear the lock to trade it again")
+    _recompute_session_lock()
+
+
 def query_nt_balance(account: str) -> float | None:
     """Query current cash balance for a specific account from ATI."""
     accounts = query_nt_accounts(nt_port)
@@ -12495,6 +12867,8 @@ def _bracket_guard_event(line: str, now: float | None = None) -> str | None:
             book.pop(min(done or list(book), key=lambda k: book[k][2]), None)
         # no return: a Filled close is also a fill the orphan check below must see
     m = _NT_REJECT_RE.search(line)
+    if m and m["name"] == "Entry":
+        _trade_cap_release(m["acct"], _fills_oid_sid.get((m["acct"], m["oid"])) or "")
     if m:
         stamp = _nt_log_stamp(line)
         if stamp is not None and now - stamp > BRACKET_GUARD_MAX_AGE_S:
@@ -13277,6 +13651,8 @@ _TRIP_STATE = {
     ("stop", "soft"):   ("soft_stop",   Fore.RED,   "⛔", "STOP HIT",  "Limit", "P to resume"),
     ("target", "hard"): ("hard_target", Fore.GREEN, "🎯", "TARGET HIT", "Target", "⇧X=EXIT"),
     ("target", "soft"): ("soft_target", Fore.GREEN, "🎯", "TARGET HIT", "Target", "P to resume"),
+    ("max_loss", "hard"): ("hard_stop", Fore.RED, "⛔", "ACCOUNT MAX LOSS", "Floor",
+                           "locked until you clear it (account settings)"),
 }
 
 
@@ -13598,6 +13974,11 @@ async def balance_monitor():
             # account tripping only flattens and locks that account; the
             # others keep trading the signal.
             for acct in target_accounts():
+                if acct not in _max_loss_locked:
+                    try:
+                        await _max_loss_check(acct)
+                    except Exception as exc:
+                        logger.error(f"ACCOUNT MAX LOSS  {acct}: check failed: {exc!r}")
                 if acct in account_stops:
                     continue  # already locked (hard) or paused-out (soft)
                 if acct not in session_start_balances:
@@ -13939,6 +14320,7 @@ async def listen(token: str):
 
                 # Restore persisted session if still in the same trading session
                 restored = restore_session_state()
+                _max_loss_reapply_locks()
 
                 # Snapshot account balances (realized CashValue) for the
                 # session P&L baseline. When an ATM stop or target fills and
@@ -14518,6 +14900,7 @@ def web_state() -> dict:
             "prop": is_prop_account(name),
             "profile": profile_summary(name),
             "limits": get_account_limits(name),
+            "max_loss": max_loss_status(name),
         })
     atm_templates = list_atm_strategies()   # one disk glob, reused below
     return {
@@ -14550,6 +14933,7 @@ def web_state() -> dict:
         # actually seen on the wire, not ATM-template spellings.
         "strategies_seen": list(pub_strategies_seen),
         "rule_defaults": dict(DEFAULT_RULE),
+        "trade_counts": trade_counts_view(),
         "catalog": instrument_catalog(),
         "favorites": [f for f in (config_get("web_favorites") or [])
                       if isinstance(f, str)][:12],
@@ -14856,6 +15240,105 @@ async def _web_set_strategy(name, follow_publisher=None) -> tuple[bool, str]:
     refresh_terminal()
     logger.info(f"WEB STRATEGY  {'; '.join(msg_bits)}")
     return True, " · ".join(msg_bits) or "no change"
+
+
+async def _web_set_max_loss(account, amount, kind, start=None, trail_stop=None,
+                            clear_lock=False) -> tuple[bool, str]:
+    """Set, change, switch off, or clear the lock of one account's max loss.
+
+    Changing only the amount or the trailing stop keeps the floor's history
+    (its start, its peak); a new kind or starting balance starts it over.
+    Clearing the lock leaves the setting armed — an account still at or
+    under its floor locks again at the next poll."""
+    acct = sanitize_ati(str(account or "").strip())
+    if not acct:
+        return False, "account required"
+    if clear_lock:
+        st = get_max_loss(acct)
+        if not st or not st["hit"]:
+            return False, f"{acct} is not locked by its max loss"
+        _max_loss_update(acct, hit=None)
+        if acct in _max_loss_locked:
+            _max_loss_locked.discard(acct)
+            if account_stops.get(acct) == "hard":
+                del account_stops[acct]
+            _recompute_session_lock()
+        logger.warning(f"ACCOUNT MAX LOSS  {acct} lock cleared from the web page")
+        _dash_set_alert(Fore.GREEN + f"  ▶  {acct}: max-loss lock cleared" + Style.RESET_ALL)
+        now = max_loss_status(acct)
+        tail = ""
+        if now and now["room"] is not None and now["room"] <= 0:
+            tail = (f" — still under its floor (${now['floor']:,.2f}); it locks again at the next "
+                    "check unless the limit changes")
+        return True, f"max-loss lock cleared for {acct}{tail}" + config_save_warning()
+    kind = str(kind or "").strip().lower()
+    try:
+        amt = float(amount or 0)
+    except (TypeError, ValueError):
+        return False, "max loss must be a number"
+    if kind == "off" or amt == 0:
+        prev = get_max_loss(acct)
+        _max_loss_write(acct, None)
+        if acct in _max_loss_locked:
+            _max_loss_locked.discard(acct)
+            if account_stops.get(acct) == "hard":
+                del account_stops[acct]
+            _recompute_session_lock()
+        logger.info(f"ACCOUNT MAX LOSS  {acct} switched off" + (" (its lock with it)" if prev and prev["hit"] else ""))
+        return True, f"max loss off for {acct}" + config_save_warning()
+    if kind not in MAX_LOSS_KINDS:
+        return False, "kind must be fixed, eod or intraday"
+    if not math.isfinite(amt) or amt <= 0:
+        return False, "max loss must be a positive dollar amount (how far the balance may fall)"
+
+    def _bal(v, what):
+        if v is None or str(v).strip() == "":
+            return None, None
+        try:
+            f = float(str(v).replace(",", "").replace("$", ""))
+        except (TypeError, ValueError):
+            return None, f"{what} must be a number"
+        if not math.isfinite(f) or f <= 0:
+            return None, f"{what} must be a positive balance"
+        return round(f, 2), None
+    st_bal, err = _bal(start, "starting balance")
+    if err:
+        return False, err
+    if st_bal is None:
+        st_bal, _open = _max_loss_equity(acct)
+        if st_bal is None:
+            return False, f"no balance known for {acct} yet — enter the starting balance"
+        st_bal = round(st_bal, 2)
+    trail, err = _bal(trail_stop, "trailing stop")
+    if err:
+        return False, err
+    if trail is not None and kind == "fixed":
+        trail = None
+    if trail is not None and trail <= st_bal - amt:
+        return False, (f"the trailing stop (${trail:,.2f}) must be above the starting floor "
+                       f"(${st_bal - amt:,.2f})")
+    prev = get_max_loss(acct)
+    sess = _max_loss_session()
+    keep = prev and prev["kind"] == kind and abs(prev["start"] - st_bal) < 0.005
+    rec = {"amount": round(amt, 2), "kind": kind, "start": st_bal,
+           "since": prev["since"] if keep else sess,
+           "adj0": prev["adj0"] if keep else _max_loss_day_adj(acct, sess)}
+    if trail is not None:
+        rec["trail_stop"] = trail
+    if keep and prev["peak"] is not None:
+        rec["peak"] = prev["peak"]
+    if prev and prev["hit"]:
+        rec["hit"] = prev["hit"]          # a lock is cleared on purpose, never by a re-save
+    if not _max_loss_write(acct, rec) and not _cfg_unsaved:
+        return False, f"max loss for {acct} was NOT saved{config_save_warning()}"
+    now = max_loss_status(acct) or {}
+    logger.info(f"ACCOUNT MAX LOSS  {acct}  {MAX_LOSS_KIND_LABEL[kind]} ${amt:,.2f} from "
+                f"${st_bal:,.2f}{f' (trailing stops at ${trail:,.2f})' if trail else ''}  "
+                f"floor now ${now.get('floor', 0):,.2f}" + ("" if keep else "  (started over)"))
+    room = now.get("room")
+    roomtxt = f", ${room:,.2f} above it" if room is not None else ""
+    return True, (f"max loss saved for {acct}: {MAX_LOSS_KIND_LABEL[kind]}, floor "
+                  f"${now.get('floor', st_bal - amt):,.2f}{roomtxt}") + config_save_warning()
 
 
 async def _web_set_limits(account, target, target_mode, stop, stop_mode) -> tuple[bool, str]:
@@ -15405,6 +15888,7 @@ def web_live(force: bool = False) -> dict:
                 "stop": account_stops.get(name),
                 "profile": profile_summary(name),
                 "limits": get_account_limits(name),
+                "max_loss": max_loss_status(name) if name in managed else None,
                 "positions": [p for p in snap["positions"] if p["account"] == name],
                 # NinjaTrader lists every account its connections have ever
                 # reported — closed evaluations included — so the page can
@@ -16612,9 +17096,16 @@ def _pnl_settle_late(account: str, amount: float, date: str,
     if any(not _fills_row_can_take(r, float(r.get("pnl") or 0.0) + share)
            for r, share in zip(rows, shares)):
         return False if defer else _pnl_unseen_row(account, amount, date, trades, ts, shape)
+    waiting = _fills_wait.get(account) or []
     for r, share in zip(rows, shares):
         r["pnl"] = round(r["pnl"] + share, 2)
         r["late"] = True
+        if any(r is w for _, w in waiting):
+            # Its own money is still to come, and is written over the
+            # estimate when it does: carried as cost, as an entry's fee
+            # parked on its lot is, this survives that (it was lost there,
+            # and turned up again only at the settle-up, on the last row).
+            r["cost"] = round(float(r.get("cost") or 0.0) + share, 4)
     return True
 
 
@@ -17819,6 +18310,7 @@ FILLS_PARK_HOLD_S = 2.5          # a commission-sized dip waits this long for an
 FILLS_POOL_HOLD_S = 3.0          # realized covering more than the rows waiting waits this long for the rest
 FILLS_LATE_COST_AGE_S = 120.0    # a lot entered longer ago than this is not what a stray fee paid for
 _fills_money: dict[str, list[tuple[float, float]]] = {}   # account -> (ts, $) realized moves with nothing to take them yet
+_fills_unsure: dict[str, float] = {}   # account -> last time rows were paid a move that may have held another entry's fee
 
 
 def _fills_in_flight(account: str, ts: float) -> bool:
@@ -17979,6 +18471,10 @@ def _fills_pool_overshoots(account: str, rows: list[dict], pool: float) -> bool:
 
 
 def _fills_entry_fee_unread(account: str, rows: list[dict], pool: float) -> bool:
+    return _fills_unread_entry_fee(account, rows, pool) != 0.0
+
+
+def _fills_unread_entry_fee(account: str, rows: list[dict], pool: float) -> float:
     """Is there a commission in this realized move that these rows do not
     owe — an entry whose fill line the tail has not read yet?
 
@@ -17991,23 +18487,246 @@ def _fills_entry_fee_unread(account: str, rows: list[dict], pool: float) -> bool
     better than it was when it closes. What the rows owe is known exactly —
     their exits' commission, plus their entries' where not yet parked —
     and commissions come in whole contracts: a remainder that is a whole
-    number of this account's per-contract rate is an entry on its way."""
+    number of this account's per-contract rate is an entry on its way.
+
+    Returns that fee as the (negative) dollars it is, or 0.0."""
     owed = total = 0.0
     for r in rows:
         g, rate = _fills_cash_gross(r), _fills_comm.get((account, r.get("symbol")))
         if g is None or not rate:
-            return False
+            return 0.0
         q = abs(int(r.get("qty") or 0)) or 1
         owed += rate * q + max(0.0, rate * q + float(r.get("cost") or 0.0))
         total += g
     extra = round(total - pool - owed, 2)
     if extra < 0.2:
-        return False
+        return 0.0
     for rate in {v for (a, _r), v in _fills_comm.items() if a == account and v}:
         k = round(extra / rate)
         if 1 <= k <= 40 and abs(extra - k * rate) <= 0.03:
-            return True
-    return False
+            return -extra
+    return 0.0
+
+
+def _fills_learn_round_trip(account: str, row: dict, pool: float,
+                            opened: list[tuple], pend: list[tuple]) -> None:
+    """Learn the commission rate from a trade whose money is unambiguous:
+    one row, the book agreeing with the snapshot, and no entry in the
+    window but the row's own. What its prices made less what realized
+    moved is exactly its commission — both sides when its own entry's fee
+    is in this move (entered inside the window, nothing parked), the exit
+    alone when the entry's fee was parked on it already.
+
+    The rate used to be learned only from an entry's dip waiting out
+    FILLS_PARK_HOLD_S with no exit row in sight. An account trading
+    back to back never has that: every entry's fee lands beside the
+    previous trade's exit money. With no rate there is nothing to take the
+    next entry's fee back out of a move, so each exit paid its successor's
+    entry commission — every other row $2.18 low, the next $2.18 high
+    (end to end, 24 trades a minute on three accounts: 18 of 72 rows)."""
+    if _fills_book_unsure(account):
+        return
+    g = _fills_cash_gross(row)
+    q = abs(int(row.get("qty") or 0))
+    root = row.get("symbol")
+    if g is None or not q or not row.get("fills") or not root:
+        return
+    t_in = float(row.get("opened_ts") or 0.0)
+    if t_in <= _fills_unsure.get(account, 0.0):
+        return                       # its entry's fee may have gone to the trade before it
+    own = [e for e in opened if e[1] == root and abs(e[0] - t_in) < 0.5]
+    if len(opened) != len(own):
+        return                       # another entry's fee may be in this move
+    if sum(abs(int(e[2])) for e in own) not in (0, q):
+        return                       # a partial exit of a bigger entry: whose fees are in it is not known
+    # Money from before this trade went in is not this trade's.
+    if any(t < t_in - 1.0 for t, _ in pend):
+        return
+    parked = float(row.get("cost") or 0.0)
+    if parked and not own:
+        sides = q                    # its entry's fee is on the row already
+    elif own and not parked:
+        sides = 2 * q                # entered inside the window: both fees are in this move
+    else:
+        return                       # where its entry's fee went is not known
+    _fills_teach_rate(account, root, round((g - pool) / sides, 4))
+
+
+_fills_rate_seen: dict[tuple[str, str], float] = {}   # (account, ROOT) -> a first reading, waiting for a second
+
+
+def _fills_rate_from_snapshot(account: str, before: dict[str, int], after: dict[str, int],
+                              dreal: float | None) -> None:
+    """Learn a market's commission from the snapshot alone, where no rate is
+    known yet: between two polls one market went from flat to held, nothing
+    else moved, and realized dipped by a commission's worth. That dip is
+    the entry's fee — whatever the log has or has not been read yet, which
+    is exactly when the fills engine cannot tell (an account trading back to
+    back with its log seconds behind never let an entry's fee wait alone,
+    so it never learned a rate, and with no rate a move cannot be shared
+    out by commissions). Taken only when a second such reading agrees to
+    the cent: a round trip that fitted inside one poll, or an exit's money
+    a poll late, is not a rate twice."""
+    if dreal is None or dreal >= 0:
+        return
+    moved = [r for r in set(before) | set(after) if before.get(r, 0) != after.get(r, 0)]
+    if len(moved) != 1:
+        return
+    root = moved[0]
+    if before.get(root, 0) or not after.get(root, 0) or _fills_comm.get((account, root)):
+        return
+    per = round(-dreal / abs(after[root]), 4)
+    if not 0 < per <= FILLS_MAX_COMM_PER_SIDE:
+        return
+    first = _fills_rate_seen.get((account, root))
+    if first is not None and abs(per - first) <= 0.011:
+        _fills_rate_seen.pop((account, root), None)
+        _fills_teach_rate(account, root, per)
+    else:
+        _fills_rate_seen[(account, root)] = per
+
+
+def _fills_teach_rate(account: str, root: str | None, per: float) -> None:
+    """Take `per` ($/contract/side) as this market's commission: as it is
+    when nothing is known yet, blended in when within a quarter of what
+    is — two fees in one move, or a fee and a stray cent, is not a rate,
+    and taught as one it prices every trade after it wrong."""
+    global _fills_dirty
+    if not root or not 0 < per <= FILLS_MAX_COMM_PER_SIDE:
+        return
+    old = _fills_comm.get((account, root))
+    if old is None:
+        _fills_comm[(account, root)] = round(per, 4)
+    elif 0.75 * old <= per <= 1.25 * old:
+        _fills_comm[(account, root)] = round(old * 0.7 + per * 0.3, 4)
+    else:
+        return
+    _fills_dirty = True
+
+
+def _fills_solve_rate(account: str, rows: list[dict], pool: float,
+                      entries: list[tuple[dict, str, int]], known: list[tuple]) -> float:
+    """The per-contract commission in this move when no rate is known yet
+    for its market, or 0.0.
+
+    The rows' fills say exactly what their exits made; the move is that
+    less every commission in it — each row's exit, each row's entry where
+    it entered inside the window and nothing was parked on it, and the
+    still-open `entries` that filled in the same move. One market, one
+    rate: the shortfall over the number of sides is it. Only when every
+    side is accounted for: a row whose entry's fee went somewhere unknown,
+    two markets, or a book still disagreeing with the snapshot (a line not
+    read yet) leaves nothing to solve."""
+    if _fills_book_unsure(account):
+        return 0.0
+    roots = {root for _, root, _ in entries} | {r.get("symbol") for r in rows}
+    if len(roots) != 1:
+        return 0.0
+    root = next(iter(roots))
+    gross, sides = 0.0, 0
+    for r in rows:
+        g, q = _fills_cash_gross(r), abs(int(r.get("qty") or 0))
+        if g is None or not q or not r.get("fills"):
+            return 0.0
+        gross += g
+        t_in = float(r.get("opened_ts") or 0.0)
+        if t_in <= _fills_unsure.get(account, 0.0):
+            return 0.0               # its entry's fee may have gone to the trade before it
+        if any(abs(float(lot.get("ts") or 0.0) - t_in) < 0.5 for lot, _, _ in entries):
+            return 0.0               # a partial exit: the lot still open is this row's own entry
+        own = sum(abs(int(e[2])) for e in known if e[1] == root and abs(e[0] - t_in) < 0.5)
+        if float(r.get("cost") or 0.0):
+            sides += q                   # its entry's fee is on the row already
+        elif own == q:
+            sides += 2 * q               # its entry's fee is among the moves
+        else:
+            return 0.0
+    sides += sum(abs(int(q)) for _, _, q in entries)
+    per = round((gross - pool) / sides, 4) if sides else 0.0
+    return per if 0 < per <= FILLS_MAX_COMM_PER_SIDE else 0.0
+
+
+def _fills_entries_behind(account: str, pend: list[tuple[float, float]]) -> list[tuple]:
+    """The entries whose fees can still be among these moves: looked up
+    past FILLS_ENTRY_COMM_WINDOW_S — a trade held a few seconds with the log
+    a few seconds behind has its row cut after its entry has aged out of
+    that window, its fee still waiting here — but not one that filled well
+    before the oldest move kept."""
+    if not pend:
+        return []
+    since = pend[0][0] - (2 * PNL_TRACK_INTERVAL + 1.0)
+    return [e for e in _fills_entries.get(account) or [] if e[0] >= since]
+
+
+def _fills_exact_moves(account: str, rows: list[dict], pend: list[tuple[float, float]]) -> tuple | None:
+    """The realized moves, in the order they reached the snapshot, that add
+    up to exactly what these rows are owed — or None.
+
+    With the commission rate known, a row's money is known to the cent: its
+    fills' gross, less its exit's commission, less its entry's where that
+    was not parked on it (it entered inside the window). Entries still open
+    whose fills came before a move paid their commission out of it. So walk
+    the moves in order, adding in the fees of the entries filled by then:
+    the furthest point where the total is what the rows are owed is where
+    their money ends. What comes after is someone else's — a later exit
+    whose line the tail has not read, the next entry's fee — and waits for
+    its own row or lot.
+
+    Taking every move there was instead, the snapshot a fill or two ahead
+    of the log handed a later trade's money to the row that happened to be
+    waiting, whenever the lots and the snapshot showed the same size by
+    coincidence (an exit unread, the next entry's position already up):
+    −$18.72 on a −$9.36 trade, and the trades after it short to match
+    (end to end, 2026-12-21, the log 4 s behind).
+
+    Returns (moves taken, their total less the parked fees' share, the
+    (lot, fee) pairs to park, the entries settled). None where any row's
+    money cannot be known exactly — no rate, a position adopted at a
+    restart, a partial exit of a bigger entry, an entry whose fee went
+    somewhere unknown — and the caller decides as before."""
+    if not pend:
+        return None
+    known = _fills_entries_behind(account, pend)
+    owed = 0.0
+    done: list[tuple] = []
+    for r in rows:
+        g, q, root = _fills_cash_gross(r), abs(int(r.get("qty") or 0)), r.get("symbol")
+        rate = _fills_comm.get((account, root))
+        if g is None or not q or not rate or not r.get("fills"):
+            return None
+        t_in = float(r.get("opened_ts") or 0.0)
+        own = [e for e in known if e[1] == root and abs(e[0] - t_in) < 0.5]
+        n_own = sum(abs(int(e[2])) for e in own)
+        if float(r.get("cost") or 0.0):
+            owed += g - rate * q             # its entry's fee is on the row already
+        elif n_own == q:
+            owed += g - 2 * rate * q         # its entry's fee is among the moves
+        else:
+            return None
+        done.extend(own)
+    used: set[int] = set()
+    ents = []
+    for e in sorted(known, key=lambda e: e[0]):
+        if e in done:
+            continue
+        t, root, q = e
+        rate = _fills_comm.get((account, root))
+        lot = _fills_lot_for_entry(account, root, t, used)
+        if lot is not None and rate and not float(lot.get("cost") or 0.0):
+            ents.append((t, lot, rate * abs(int(q)), e))
+    best = None
+    total, prev = 0.0, float("-inf")
+    for k, (tk, d) in enumerate(pend, 1):
+        total += d
+        # An entry filled just before this move reached the snapshot may
+        # book its fee into the next one: tried with and without it.
+        for fees in ([x for x in ents if x[0] <= tk], [x for x in ents if x[0] <= prev]):
+            pool = round(total + sum(x[2] for x in fees), 2)
+            if abs(pool - round(owed, 2)) <= 0.02:
+                best = (k, pool, [(x[1], x[2]) for x in fees], done + [x[3] for x in fees])
+                break
+        prev = tk
+    return best
 
 
 def _fills_split_by_fills(account: str, rows: list[dict], pool: float) -> bool:
@@ -18100,15 +18819,30 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # row. Hold the money a poll so the rest of the order joins first.
         _fills_money[account] = pend[-16:]
         return False
+    rest: list[tuple[float, float]] = []
+    taken = pend
+    exact = None
+    unpriced: list[tuple[dict, str, int]] = []
     if waiting:
+        rows = [r for _, r in waiting]
+        pool = dreal
+        park: list[tuple[dict, float]] = []
+        solved = 0.0
+        # Where the rate is known, what these rows are owed is known to the
+        # cent; the moves since they were cut, taken in order, either add
+        # up to it at some point or they do not.
+        exact = _fills_exact_moves(account, rows, pend)
+    if exact is not None:
+        k, pool, park, _done = exact
+        taken, rest = pend[:k], pend[k:]
+        fits = True
+    elif waiting:
         # An entry in the same window whose lots are STILL open paid its
         # commission out of this delta too: take the known rate back out
         # and park it on that lot, so the rows share only what the exits
         # made. An entry that already closed inside the window (a
         # one-second stop-out) is part of a row here, and its commission
         # belongs in that row.
-        pool = dreal
-        park: list[tuple[dict, float]] = []
         used: set[int] = set()
         for t, root, q in opened:
             rate = _fills_comm.get((account, root))
@@ -18116,11 +18850,30 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             if lot is not None and rate:
                 pool += rate * q
                 park.append((lot, rate * q))
-        rows = [r for _, r in waiting]
+            elif lot is not None:
+                unpriced.append((lot, root, q))
+        if unpriced and not park:
+            # No rate known yet for this market: what the move is short of
+            # these rows' fills is commission, at one rate per contract —
+            # theirs and the new entries' alike.
+            solved = _fills_solve_rate(account, rows, dreal, unpriced, _fills_entries_behind(account, pend))
+            if solved:
+                for lot, _root, q in unpriced:
+                    pool += solved * q
+                    park.append((lot, solved * q))
         if age < FILLS_PARK_HOLD_S and _fills_entry_fee_unread(account, rows, pool):
             # An entry filled in this same move and its line is not read
             # yet: wait a poll for its lot, so its fee is parked on IT
             # (above) and the exits are paid what the exits made.
+            _fills_money[account] = pend[-16:]
+            return False
+        if (_fills_book_unsure(account)
+                and not all(_fills_comm.get((account, r.get("symbol"))) for r in rows)
+                and ts - min(t for t, _ in waiting) < FILLS_MONEY_WINDOW_S - 1.5 * PNL_TRACK_INTERVAL):
+            # No rate known yet and a fill still unread: nothing will be
+            # able to take that fill's commission back out of the rows
+            # later, so wait for its line — while the rows are young
+            # enough to still be waiting when it comes.
             _fills_money[account] = pend[-16:]
             return False
         if age < FILLS_POOL_HOLD_S and _fills_pool_overshoots(account, rows, pool):
@@ -18147,9 +18900,39 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         if not fits and park and _fills_rows_fit(account, rows, dreal):
             pool, park, fits = dreal, [], True      # the entries' commissions are not in this move
     if waiting and fits:
-        _fills_money.pop(account, None)
+        if exact is None and (_fills_book_unsure(account) or (unpriced and not solved)):
+            # Paid with a fill still unread (the book and the snapshot
+            # disagree) or an entry's fee with no rate to take it out: this
+            # move may hold the next entry's commission. Nothing entered by
+            # now can teach the rate from its own round trip.
+            _fills_unsure[account] = ts
+        if rest:
+            # Moves after the ones these rows add up to: a later exit whose
+            # line is not read yet, the next entry's fee. They wait for
+            # their own row or lot.
+            _fills_money[account] = rest[-16:]
+        else:
+            _fills_money.pop(account, None)
+        fee = _fills_unread_entry_fee(account, rows, pool)
+        if fee:
+            # The hold for the entry's line ran out with the line still
+            # unread (the log a few seconds behind the snapshot): the rows
+            # are paid what THEY owe, and the entry's fee is held back as
+            # money of its own — parked on that entry's lot when its line
+            # arrives, or, claimed by nothing, left to the settle-up like
+            # any other. Handed to the rows, the exit read one commission
+            # worse and the next trade one better (Sunday 2026-12-20, end
+            # to end: −$6.54 and −$2.18 for two $4.36 scratches).
+            pool = round(pool - fee, 2)
+            # Its window runs from when it reached the snapshot, not from
+            # now: a fee no entry ever claims is not held past its time.
+            _fills_money[account] = [(max(t for t, _ in taken), fee)] + rest[-15:]
+            logger.info(f"FILLS  {account}: ${fee:+,.2f} of this move is an entry's commission these "
+                        f"exits do not owe — held for that entry")
         for lot, amount in park:
             lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
+        if solved and park:
+            _fills_teach_rate(account, rows[0].get("symbol"), solved)
         if len(rows) == 1:
             r = rows[0]
             # NinjaTrader's dollars for this exit, less what its first-in-
@@ -18157,6 +18940,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             # make: the row's own gross, minus the commission actually paid.
             r["pnl"] = round(pool - float(r.get("nt_delta") or 0.0) + float(r.get("cost") or 0.0), 2)
             r["approx"] = False
+            if not park and not fee:
+                _fills_learn_round_trip(account, r, pool, opened, taken)
         elif not _fills_split_by_fills(account, rows, pool):
             # Reached only with a row that has no price-based gross (a
             # position adopted at a restart): nothing to hold the split to.
@@ -18175,7 +18960,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             if any(r0 is r for r in rows):
                 _fills_last_row.pop(key, None)
         _fills_wait[account] = []
-        _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in opened]
+        done = exact[3] if exact is not None else opened
+        _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in done]
         _pnl_dirty = True
         _fills_dirty = True
         return True
@@ -18194,9 +18980,19 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
                 if ts - t <= FILLS_ENTRY_COMM_WINDOW_S + FILLS_PARK_HOLD_S + PNL_TRACK_INTERVAL]
     total_q = sum(q for _, _, q in parkable) or 1
     held_long_enough = age >= FILLS_PARK_HOLD_S
-    book_quiet = not any(k[0] == account for k in _fills_mismatch)
+    # Every move a dip — a rise is an exit's money, never a commission —
+    # and, where the rate is known, the size of these entries' fees: three
+    # moves of −$2.18 are an entry, a scratch exit and the next entry,
+    # not one entry's $6.54. Where it is not known, what is parked here is
+    # also what the rate is learned from, so the book must not merely
+    # match the snapshot in size by coincidence either.
+    rates = [_fills_comm.get((account, root)) for _, root, _ in parkable]
+    owed = sum(r * q for r, (_, _, q) in zip(rates, parkable)) if parkable and all(rates) else 0.0
+    book_quiet = not (_fills_book_unsure(account) if not owed
+                      else any(k[0] == account for k in _fills_mismatch))
+    fee_sized = all(d < 0 for _, d in pend) and (not owed or 0.75 <= abs(dreal) / owed <= 1.25)
     if (parkable and dreal < 0 and abs(dreal) / total_q <= FILLS_MAX_COMM_PER_SIDE
-            and held_long_enough and book_quiet):
+            and held_long_enough and book_quiet and fee_sized):
         # Nothing closed: this is what the entries cost. Park it on their
         # lots so the row at exit carries it, and learn the rate. A dip
         # too big to be a commission is a loss whose row is still on its
@@ -18211,7 +19007,14 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             per = abs(share) / q
             if 0 < per <= FILLS_MAX_COMM_PER_SIDE:
                 old = _fills_comm.get((account, root))
-                _fills_comm[(account, root)] = round(per if old is None else (old * 0.7 + per * 0.3), 4)
+                if old is None:
+                    _fills_comm[(account, root)] = round(per, 4)
+                elif 0.75 * old <= per <= 1.25 * old:
+                    # Within a quarter of what is known: a real rate change is
+                    # followed. Two fees in one dip (2× the rate) or a fee
+                    # split with a stray cent is not a rate, and taught as one
+                    # it prices every trade after it wrong.
+                    _fills_comm[(account, root)] = round(old * 0.7 + per * 0.3, 4)
         _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in parkable]
         _fills_dirty = True
         return False
@@ -18257,6 +19060,7 @@ def _fills_reconcile_book(account: str, shape: dict[str, int], row: dict, ts: fl
     for root in set(mine) | set(shape):
         if mine.get(root, 0) != shape.get(root, 0):
             _fills_mismatch[(account, root)] = ts - FILLS_BOOK_GRACE_S - 1
+            _fills_mismatch_seen.pop((account, root), None)
     _fills_sync_book(account, shape, row, ts)
 
 
@@ -18358,6 +19162,7 @@ def _fills_adopt_replay(account: str, shape: dict[str, int], ts: float) -> int:
             if l.get("brackets"):
                 l["brackets"] = list(l["brackets"])
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
         if new:
             _fills_lots[key] = new
             _fills_cash[key] = [list(x) for x in S.cash.get(key) or []]
@@ -18379,6 +19184,32 @@ def _fills_adopt_replay(account: str, shape: dict[str, int], ts: float) -> int:
         _fills_dirty = True
     return taken
 _fills_mismatch: dict[tuple[str, str], float] = {}   # (account, ROOT) -> since when they disagree
+_fills_mismatch_seen: dict[tuple[str, str], tuple] = {}   # (account, ROOT) -> (snapshot size, lots open) last judged
+_fills_price_doubt: set[str] = set()   # accounts whose lots match the snapshot in size but not in price
+
+
+def _fills_book_unsure(account: str) -> bool:
+    """Might a fill on this account still be unread? The lots and the
+    snapshot disagree in size — or agree in size by coincidence only: an
+    exit not read yet while the next entry's position is already up shows
+    the same +1 on both sides, and only the average price tells them apart."""
+    return account in _fills_price_doubt or any(k[0] == account for k in _fills_mismatch)
+
+
+def _fills_price_differs(key: tuple[str, str], row: dict) -> bool:
+    """Is the one lot open at a different price from the snapshot's
+    position? Judged only for a single lot, where the two must be the same
+    fill: how NinjaTrader averages a position built from several is not
+    something to hang a doubt on."""
+    lots = _fills_lots.get(key) or []
+    if len(lots) != 1 or len(_fills_cash.get(key) or [None]) != 1:
+        return False
+    snap = _pnl_avg_price(row, key[1])
+    try:
+        mine = float(lots[0].get("price") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return bool(snap and mine) and abs(snap - mine) > 0.005
 
 
 def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) -> None:
@@ -18400,18 +19231,42 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
     for key in [k for k in _fills_mismatch
                 if k[0] == account and k[1] not in mine and k[1] not in shape]:
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
+    doubt = False
     for root in set(mine) | set(shape):
         key = (account, root)
         have, want = mine.get(root, 0), shape.get(root, 0)
         if have == want:
             _fills_mismatch.pop(key, None)
+            _fills_mismatch_seen.pop(key, None)
+            doubt = doubt or (bool(want) and _fills_price_differs(key, row))
             continue
         lots = _fills_lots.get(key) or []
         snapshot_sourced = bool(lots) and all(not l.get("oid") for l in lots)
         if _fills_replay_pending(account):
             _fills_mismatch[key] = ts - FILLS_BOOK_GRACE_S - 1      # then judged at once, as at any boot
+            _fills_mismatch_seen.pop(key, None)
             continue
         since = _fills_mismatch.setdefault(key, ts)
+        # The grace is for ONE fill's line to reach the tail. When either
+        # side has moved since the last poll — another fill on the
+        # snapshot, a line read into the lots — the disagreement now is a
+        # different one and gets its own grace. Timed from the first
+        # disagreement instead, an account trading every few seconds with
+        # the log a couple of seconds behind never agreed with its
+        # snapshot for long enough to reset the clock: the lots were
+        # re-seeded while the next entry's line was merely late, that line
+        # then opened a second lot on top, and every row after it paired an
+        # entry with the exit before it — $0.00 trades carrying only their
+        # fees, twelve in a row (end to end, 2026-12-21).
+        # Judged by WHICH lots are open, not how many: an exit read and the
+        # next entry read between two polls leave the count where it was.
+        now_seen = (want, tuple((round(float(l.get("ts") or 0.0), 3), int(l.get("qty") or 0))
+                                for l in lots))
+        seen = _fills_mismatch_seen.get(key)
+        if seen is not None and seen != now_seen:
+            since = _fills_mismatch[key] = ts
+        _fills_mismatch_seen[key] = now_seen
         # Every lot waits out the grace — the one adopted from a snapshot
         # too. The bridge shows an exit a second before the tail reads
         # it; a lot dropped in that second leaves the exit's fill with
@@ -18422,6 +19277,7 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
         if ts - since < FILLS_BOOK_GRACE_S:
             continue
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
         _fills_cash.pop(key, None)          # NinjaTrader's view is re-derived from the lots at the next fill
         if not want:
             _fills_lots.pop(key, None)
@@ -18453,6 +19309,10 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
             logger.info(f"FILLS  {account} {root}: snapshot shows {want:+d}, lots had {have:+d} — "
                         "re-seeded from the snapshot")
         _fills_dirty = True
+    if doubt:
+        _fills_price_doubt.add(account)
+    else:
+        _fills_price_doubt.discard(account)
 
 
 # ---------- Rebuilding a day from NinjaTrader's log ----------
@@ -19332,6 +20192,7 @@ def _pnl_observe(live: dict, now: float | None = None,
                 if _fills_replayed is not None:
                     _fills_adopt_replay(name, shape, ts)
                 _fills_sync_book(name, shape, row, ts)
+                _fills_rate_from_snapshot(name, prev["shape"], shape, dreal)
                 money = dreal if dreal is not None else (dcash if realized is None else None)
                 if _fills_assign_money(name, money, ts, date, day["trades"], shape):
                     _pnl_dirty = True
@@ -20299,6 +21160,10 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
                     data.get("account"), data.get("target"),
                     data.get("target_mode"), data.get("stop"),
                     data.get("stop_mode")))
+            elif path == "/api/max_loss":
+                ok, msg = _web_run(_web_set_max_loss(
+                    data.get("account"), data.get("amount"), data.get("kind"),
+                    data.get("start"), data.get("trail_stop"), bool(data.get("clear_lock"))))
             elif path == "/api/profiles":
                 ok, msg = _web_run(_web_set_profiles(data.get("profiles"),
                                                      data.get("only")))
@@ -21184,7 +22049,12 @@ function renderAccounts(){
     tr.appendChild(cells.work=td("num"+(a.working?"":" dim"),a.working||"—"));
 
     const at=el("td");at.style.textAlign="right";
-    if(a.stop)at.appendChild(el("span","tag bad",a.stop.toUpperCase()));
+    const mlHit=a.max_loss&&a.max_loss.hit;
+    if(mlHit){const t=el("span","tag bad","MAX LOSS");
+      t.title="Hit its account max loss (floor $"+a.max_loss.floor.toLocaleString()+
+        ") — flattened and locked until you clear the lock in its settings";
+      at.appendChild(t)}
+    else if(a.stop)at.appendChild(el("span","tag bad",a.stop.toUpperCase()));
     if(a.status&&a.status!=="Connected")at.appendChild(el("span","tag bad",a.status.toUpperCase()));
     if(!a.managed){
       const hb=btn(a.hidden?"Unhide":"Hide","tiny ghost",()=>api("/api/hide_account",
@@ -21345,6 +22215,50 @@ function accountModal(a){
        stop:sv.value,stop_mode:sm.value})));
     m.appendChild(L1);
 
+    /* Account max loss: a floor under the balance that outlives the
+       session. Reaching it flattens the account and locks it until the
+       lock is cleared here. */
+    const ML=el("div","fieldset");const ml=a.max_loss||null;
+    ML.appendChild(el("label",null,"Account max loss (not reset each session)"));
+    const mk=pickGroup(ML,[{label:"OFF",value:"off"},{label:"FIXED",value:"fixed"},
+      {label:"TRAIL EOD",value:"eod"},{label:"TRAIL INTRADAY",value:"intraday"}],
+      ml?ml.kind:"off",v=>{tsw.style.display=(v==="eod"||v==="intraday")?"":"none"});
+    const usd=v=>"$"+Number(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+    ML.appendChild(el("div","sub","FIXED: floor = starting balance − max loss, never moves. "+
+      "TRAIL EOD: the floor rises with the highest end-of-session balance. TRAIL INTRADAY: "+
+      "it rises with the highest balance seen, open profit included. Deposits and withdrawals "+
+      "SocketTrader detects move the floor with them."));
+    const mamt=numField(ML,"Max loss ($, how far the balance may fall)",ml?ml.amount:"");
+    const mstart=numField(ML,"Starting balance (blank = current balance)",ml?ml.start:"");
+    const tsw=el("div");ML.appendChild(tsw);
+    const mtrail=numField(tsw,"Trailing stops at balance (blank = keeps trailing)",
+      ml&&ml.trail_stop!=null?ml.trail_stop:"");
+    tsw.appendChild(el("div","sub","Topstep: the starting balance. Apex: starting balance + $100."));
+    tsw.style.display=(ml&&ml.kind!=="fixed")?"":"none";
+    if(ml){
+      const line=el("div","sub");
+      line.textContent="Floor now "+usd(ml.floor)+
+        (ml.equity!=null?" · balance "+usd(ml.equity)+(ml.open_counted?" (open P&L counted)":" (cash; open P&L not streamed)")+
+         " · "+usd(Math.max(ml.room,0))+" above it":"")+
+        (ml.kind!=="fixed"?" · peak "+usd(ml.peak):"");
+      ML.appendChild(line)}
+    if(ml&&ml.hit){
+      const h=el("div","sub");h.style.color="var(--red)";
+      h.textContent="⛔ LOCKED — hit "+(ml.hit.session||"")+" at "+usd(ml.hit.equity)+
+        " (floor "+usd(ml.hit.floor)+"). No entries until the lock is cleared.";
+      ML.appendChild(h);
+      ML.appendChild(btn("CLEAR MAX-LOSS LOCK","wide sm danger",()=>{
+        if(confirm("Clear "+a.name+"'s max-loss lock?\n\nIt trades again from the next signal. "+
+          "If its balance is still at or under the floor it locks again within seconds — "+
+          "change the limit first if that is not what you want."))
+          api("/api/max_loss",{account:a.name,clear_lock:true}).then(closeModal)}))}
+    ML.appendChild(btn("SAVE MAX LOSS","wide sm",()=>{
+      if(mk.value==="off"&&ml&&!confirm("Switch "+a.name+"'s max loss off"+
+        (ml.hit?" (and lift its lock)":"")+"?"))return;
+      api("/api/max_loss",{account:a.name,kind:mk.value,amount:mk.value==="off"?0:mamt.value,
+        start:mstart.value,trail_stop:mtrail.value}).then(closeModal)}));
+    m.appendChild(ML);
+
     const P=el("div","fieldset");
     P.appendChild(el("label",null,"Symbols this account trades (none = all)"));
     const allowed=(prof.symbols_allowed||[]).slice();
@@ -21429,6 +22343,7 @@ function accountModal(a){
       if("max_contracts"in r)b.push("cap "+r.max_contracts);
       if("delay_ms"in r)b.push("delay "+r.delay_ms+"ms");
       if("stagger_entries"in r)b.push("stagger "+r.stagger_entries);
+      if("max_trades"in r)b.push(r.max_trades?"max "+r.max_trades+" trades/session":"no trade cap");
       if(r.atm!=null)b.push("ATM "+(r.atm||"session"));
       if(r.reset_verify)b.push("reset verify "+r.reset_verify);
       if(r.ai)b.push("AI:"+(r.ai.provider||"on"));
@@ -21525,6 +22440,16 @@ function accountModal(a){
         numSet(optNumField(B,"Stagger tranches (1 = off)",
           "stagger_entries"in r?r.stagger_entries:null),
           "stagger_entries",v=>parseInt(v,10));
+        numSet(optNumField(B,"Max trades per session, each strategy (0 = no cap)",
+          "max_trades"in r?r.max_trades:null),"max_trades",v=>parseInt(v,10));
+        {const tc=(S.trade_counts||{})[a.name]||{};
+         const got=(r.strategies||[]).map(n=>{
+           const k=(""+n).toLowerCase().replace(/[^a-z0-9]/g,"");
+           return n+" "+(tc[k]||0)}).join(" · ");
+         B.appendChild(el("div","sub","Each strategy this rule covers counts its own entries "+
+           "(a staggered entry counts once; one NinjaTrader rejects does not count). "+
+           "Back to 0 at 4:20 PM ET. Over the cap, entries are skipped; exits always go through."+
+           (got?" This session: "+got+".":"")))}
         B.appendChild(el("label",null,"ATM override"));
         const at2=el("select");
         const oi=el("option",null,"inherit");oi.value="__inh";at2.appendChild(oi);

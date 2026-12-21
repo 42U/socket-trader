@@ -189,7 +189,7 @@ def isolate_pnl_history(tmp_path_factory):
     st._pnl_written_stat.clear()
     st._pnl_unflushed.clear()
     st._fills_lots.clear(); st._fills_wait.clear(); st._fills_entries.clear()
-    st._fills_comm.clear(); st._fills_seen_xids.clear(); st._fills_mismatch.clear()
+    st._fills_comm.clear(); st._fills_unsure.clear(); st._fills_rate_seen.clear(); st._fills_seen_xids.clear(); st._fills_mismatch.clear(); st._fills_mismatch_seen.clear(); st._fills_price_doubt.clear()
     st._fills_pv_seen.clear(); st._fills_last_row.clear(); st._fills_dirty = False
     st._fills_oif_pending.clear(); st._fills_oid_label.clear(); st._fills_money.clear()
     st._fills_last_exec.clear()
@@ -200,12 +200,14 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
+    st._trade_counts.clear(); st._trade_counts_loaded = False; st._trade_counts_session = ""
+    st._max_loss_locked.clear(); st._max_loss_peak_saved.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
     yield
     st._fills_lots.clear(); st._fills_wait.clear(); st._fills_entries.clear()
-    st._fills_comm.clear(); st._fills_seen_xids.clear(); st._fills_mismatch.clear()
+    st._fills_comm.clear(); st._fills_unsure.clear(); st._fills_rate_seen.clear(); st._fills_seen_xids.clear(); st._fills_mismatch.clear(); st._fills_mismatch_seen.clear(); st._fills_price_doubt.clear()
     st._fills_pv_seen.clear(); st._fills_last_row.clear(); st._fills_dirty = False
     st._fills_oif_pending.clear(); st._fills_oid_label.clear(); st._fills_money.clear()
     st._fills_last_exec.clear()
@@ -216,6 +218,8 @@ def isolate_pnl_history(tmp_path_factory):
     st._fills_replayed = None
     st._sync_legs.clear(); st._sync_closed.clear(); st._sync_flat_seen.clear(); st._sync_realized.clear(); st._realized_dips.clear()
     st._nt_close_reads.clear(); st._nt_unknown_sids.clear(); st._nt_tail_seen = 0.0
+    st._trade_counts.clear(); st._trade_counts_loaded = False; st._trade_counts_session = ""
+    st._max_loss_locked.clear(); st._max_loss_peak_saved.clear()
     st._expiry_pending.clear(); st._expiry_closed.clear(); st._expiry_watch.clear()
     st._expiry_dirty = False; st._expiry_loaded = False; st._expiry_loaded_at = 0.0
     st._bridge_feed = None; st._feed_gate_logged = 0.0
@@ -7192,7 +7196,8 @@ class TestPnlObserve:
         self.settle(_plive(_prow("A", 1_300.0, realized=300.0)), 210.0)
         assert st.session_adjustments.get("A", 0.0) == 0.0
 
-    def test_the_session_anchor_survives_a_restart_of_the_app(self):
+    def test_the_session_anchor_survives_a_restart_of_the_app(self, monkeypatch):
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-18")   # any session: not the clock's
         st.active_account = "A"
         st.session_start_balances["A"] = 1_300.0
         st.session_realized_anchor["A"] = 300.0
@@ -17443,3 +17448,732 @@ class TestTheBarCloseBurstOf20261217:
         assert "LEG SUPERSEDED  account=Sim101  NQ-MacroZoneB BUY" in caplog.text
         assert "not placed" in st._alert_text and "_reset_not_placed" not in caplog.text
         assert "never confirmed flat" not in caplog.text
+
+
+class TestMaxTradesPerSessionEachStrategy:
+    """A rule's max_trades: entries per strategy per session, per account."""
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, tmp_output_dir, monkeypatch):
+        st.active_account = "Leader"
+        st.follower_accounts = ["SimAI", "Sim101"]
+        st.account_profiles.clear()
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+        monkeypatch.setattr(st, "output_directory", str(tmp_output_dir))
+        monkeypatch.setattr(st, "query_nt_positions", lambda *a, **k: {})
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-18")
+        self.out = tmp_output_dir
+        self.n = 0
+        yield
+        st.account_profiles.clear(); st.follower_accounts = []
+        st._strategy_ledger.clear(); st._inflight_opens.clear(); st._closes_dispatched.clear()
+
+    def send(self, pub="NQ-MacroZoneB", cmd="PLACE", side="BUY", manual=False, qty=1):
+        self.n += 1
+        sid = f"ent:{pub.lower()}:Nasdaq:2026-12-18T09:{self.n:02d}:00-05:00"
+        sig = f"{cmd};Leader;NQ 03-27;{side};{qty};MARKET;;;DAY;;;{pub};{sid}"
+        plans, skipped = st.plan_signal_legs(sig, pub_strategy=pub, manual=manual)
+        _run_plans(plans)
+        return {p["account"]: p["signal"].split(";")[0] for p in plans}, dict(skipped)
+
+    def cap(self, account, n, strategies=("NQ-MacroZoneB",), **more):
+        st.account_profiles[account] = {"default": st._coerce_rule({}),
+                                        "rules": [st._coerce_rule({"strategies": list(strategies),
+                                                                   "max_trades": n, **more}, scoped=True)]}
+
+    def test_the_entry_over_the_cap_is_skipped_and_says_why(self):
+        self.cap("SimAI", 2)
+        for _ in range(2):
+            sent, _ = self.send()
+            assert "SimAI" in sent
+        sent, skipped = self.send()
+        assert "SimAI" not in sent and {"Leader", "Sim101"} <= set(sent)
+        assert skipped["SimAI"] == "max trades: 2/2 this session on NQ-MacroZoneB"
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 2
+
+    def test_each_strategy_counts_its_own_entries(self):
+        self.cap("SimAI", 1, strategies=("NQ-MacroZoneB", "NQ-Cooldown"))
+        assert "SimAI" in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Cooldown")[0]               # its own count
+        assert "SimAI" not in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Sides")[0]                  # not under this rule at all
+        assert st.trade_counts_view()["SimAI"] == {"nqmacrozoneb": 1, "nqcooldown": 1, "nqsides": 1}
+
+    def test_a_default_rule_cap_covers_every_strategy_one_count_each(self):
+        st.account_profiles["SimAI"] = {"default": st._coerce_rule({"max_trades": 1})}
+        assert "SimAI" in self.send("NQ-MacroZoneB")[0]
+        assert "SimAI" in self.send("NQ-Sides")[0]
+        assert "SimAI" not in self.send("NQ-Sides")[0]
+
+    def test_a_staggered_entry_counts_once(self):
+        self.cap("SimAI", 2, stagger_entries=3, stagger_interval_ms=0)
+        self.send(qty=3)
+        bodies = [f.read_text() for f in self.out.glob("oif_*.txt") if ";SimAI;" in f.read_text()]
+        assert len(bodies) == 3
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
+    def test_a_reversal_over_the_cap_still_closes(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sent, _ = self.send(cmd="REVERSEPOSITION", side="SELL")
+        assert sent["SimAI"] == "CLOSEPOSITION" and sent["Sim101"] == "REVERSEPOSITION"
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
+    def test_exits_are_never_capped(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sent, _ = self.send(cmd="CLOSEPOSITION", side="")
+        assert sent["SimAI"] == "CLOSEPOSITION"
+
+    def test_a_delayed_leg_is_checked_again_when_it_writes(self, caplog):
+        self.cap("SimAI", 1, delay_ms=0, stagger_entries=2, stagger_interval_ms=0)
+        sigs = [f"PLACE;Leader;NQ 03-27;BUY;2;MARKET;;;DAY;;;NQ-MacroZoneB;ent:a:{i}" for i in (1, 2)]
+        plans = [p for s_ in sigs for p in st.plan_signal_legs(s_, pub_strategy="NQ-MacroZoneB")[0]]
+        assert sum(p["account"] == "SimAI" for p in plans) == 2       # both planned before either wrote
+        with caplog.at_level(logging.INFO):
+            _run_plans(plans)
+        ids = {f.read_text().split(";")[12].split("~T")[0] for f in self.out.glob("oif_*.txt")
+               if ";SimAI;" in f.read_text()}
+        assert ids == {"ent:a:1~SimAI"}
+        assert "max trades: 1/1 this session on NQ-MacroZoneB" in caplog.text
+
+    def test_two_legs_waiting_at_once_cannot_both_pass_a_cap_of_one(self, monkeypatch):
+        """Both legs pass the early check, then both wait on NinjaTrader's
+        position read; whichever resumes second must still see the first's
+        count (CI 2026-12-18: Python 3.10-3.12 interleave them this way)."""
+        def slow_read(*a, **k):
+            time.sleep(0.15)
+            return 0
+        monkeypatch.setattr(st, "_pre_position", slow_read)
+        self.cap("SimAI", 1, stagger_entries=2, stagger_interval_ms=0)
+        sigs = [f"PLACE;Leader;NQ 03-27;BUY;2;MARKET;;;DAY;;;NQ-MacroZoneB;ent:b:{i}" for i in (1, 2)]
+        plans = [p for s_ in sigs for p in st.plan_signal_legs(s_, pub_strategy="NQ-MacroZoneB")[0]
+                 if p["account"] == "SimAI"]
+        _run_plans(plans)
+        ids = {f.read_text().split(";")[12].split("~T")[0] for f in self.out.glob("oif_*.txt")
+               if ";SimAI;" in f.read_text()}
+        assert len(ids) == 1 and st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+
+    def test_an_entry_ninjatrader_rejects_gives_its_count_back(self):
+        self.cap("SimAI", 1)
+        self.send()
+        sid = next(iter(st._trades_current()["SimAI"]["nqmacrozoneb"]))
+        st._fills_oid_sid[("SimAI", "a1b2c3")] = sid
+        st._bracket_guard_event(
+            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}:000|1|32|Order='a1b2c3/SimAI' Name='Entry' "
+            "New state='Rejected' Instrument='NQ MAR27' Action='Buy' Limit price=0 Stop price=0 Quantity=1 "
+            "Type='Market' Time in force=DAY Oco='' Filled=0 Fill price=0 Error='Order rejected' "
+            "Native error='Insufficient margin.'")
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+        assert "SimAI" in self.send()[0]
+
+    def test_manual_entries_do_not_count(self):
+        self.cap("SimAI", 1)
+        self.send(manual=True)
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+
+    def test_counts_survive_a_restart_and_reset_with_the_session(self, monkeypatch):
+        self.cap("SimAI", 1)
+        self.send()
+        st._trade_counts.clear(); st._trade_counts_loaded = False          # the app restarts
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 1
+        assert "SimAI" not in self.send()[0]
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: "2026-12-21")
+        assert st.trades_taken("SimAI", "NQ-MacroZoneB") == 0
+        assert "SimAI" in self.send()[0]
+
+    def test_the_rule_field_is_clamped_and_summarised(self):
+        assert st._coerce_rule({"max_trades": "7"})["max_trades"] == 7
+        assert st._coerce_rule({"max_trades": -3})["max_trades"] == 0
+        assert st._coerce_rule({"max_trades": 99999})["max_trades"] == 1000
+        st.account_profiles["SimAI"] = {"default": st._coerce_rule({"max_trades": 3})}
+        assert "≤3 trades/session each strategy" in st.profile_summary("SimAI")
+
+
+class TestAccountMaxLoss:
+    """A floor under the balance that outlives the session."""
+
+    S = "2026-12-18"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "SimA"
+        st.follower_accounts = []
+        monkeypatch.setattr(st, "get_session_id", lambda *a, **k: self.S)
+        monkeypatch.setattr(st, "_bridge_fresh", lambda: False)
+        self.closed = []
+        monkeypatch.setattr(st, "close_account_positions", lambda a: self.closed.append(a) or ["NQ 03-27"])
+
+        async def flat(_accts):
+            return []
+        monkeypatch.setattr(st, "verify_flat", flat)
+        st.account_stops.clear()
+        yield
+        st.account_stops.clear(); st.follower_accounts = []
+
+    def bal(self, v):
+        st.session_current_balances["SimA"] = v
+
+    def day(self, date, last, adj=0.0):
+        with st._pnl_lock:
+            st._pnl_days(date[:7])[date] = {"accounts": {"SimA": {"start": last, "last": last, "adj": adj}}}
+
+    def save(self, **kw):
+        args = dict(account="SimA", amount=2000, kind="fixed", start=None, trail_stop=None)
+        args.update(kw)
+        return asyncio.run(st._web_set_max_loss(**args))
+
+    def check(self):
+        asyncio.run(st._max_loss_check("SimA"))
+
+    def test_fixed_floor_locks_and_flattens_at_the_floor(self, caplog):
+        self.bal(50_000.0)
+        ok, msg = self.save(start=50_000)
+        assert ok and "floor $48,000.00" in msg
+        self.bal(48_000.01); self.check()
+        assert "SimA" not in st.account_stops
+        self.bal(47_990.0)
+        with caplog.at_level(logging.WARNING):
+            self.check()
+        assert st.account_stops["SimA"] == "hard" and self.closed == ["SimA"]
+        hit = st.get_max_loss("SimA")["hit"]
+        assert hit["floor"] == 48_000.0 and hit["equity"] == 47_990.0
+        assert "ACCOUNT MAX LOSS  account=SimA  balance=$47,990.00 (cash)  floor=$48,000.00" in caplog.text
+
+    def test_the_lock_outlives_the_session_reset_and_a_restart(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        self.bal(47_000.0); self.check()
+        st.reset_session_pnl()
+        assert st.account_stops["SimA"] == "hard"
+        st.account_stops.clear(); st._max_loss_locked.clear()        # restart
+        st._max_loss_reapply_locks()
+        assert st.account_stops["SimA"] == "hard"
+        assert "SimA" not in st.copy_trade_accounts() or "SimA" in st.account_stops
+
+    def test_clearing_the_lock_rearms_it_and_says_if_it_is_still_under(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        self.bal(47_000.0); self.check()
+        ok, msg = asyncio.run(st._web_set_max_loss("SimA", None, None, clear_lock=True))
+        assert ok and "still under its floor" in msg and "SimA" not in st.account_stops
+        self.check()
+        assert st.account_stops["SimA"] == "hard"              # locked again
+        ok, msg = self.save(amount=4000, start=50_000)          # a re-save never clears a lock
+        assert st.get_max_loss("SimA")["hit"]
+        ok, msg = asyncio.run(st._web_set_max_loss("SimA", None, None, clear_lock=True))
+        assert ok and "still under" not in msg
+        self.check()
+        assert "SimA" not in st.account_stops
+
+    def test_trailing_end_of_session_follows_the_best_close_up_to_its_stop(self):
+        self.bal(50_000.0)
+        self.save(kind="eod", start=50_000)
+        st._max_loss_update("SimA", since="2026-12-15")
+        self.day("2026-12-15", 50_600.0); self.day("2026-12-16", 51_200.0); self.day("2026-12-17", 50_900.0)
+        self.bal(51_500.0)                                     # today's high does not count until it closes
+        s = st.max_loss_status("SimA")
+        assert s["peak"] == 51_200.0 and s["floor"] == 49_200.0
+        self.save(kind="eod", start=50_000, trail_stop=49_000)
+        assert st.max_loss_status("SimA")["floor"] == 49_000.0   # stopped trailing
+        self.bal(49_000.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_trailing_intraday_follows_the_highest_balance_seen(self):
+        self.bal(50_000.0)
+        self.save(kind="intraday", start=50_000, amount=2500)
+        self.bal(52_000.0); self.check()
+        s = st.max_loss_status("SimA")
+        assert s["peak"] == 52_000.0 and s["floor"] == 49_500.0
+        assert st.get_max_loss("SimA")["peak"] == 52_000.0       # written for a restart
+        self.bal(50_000.0); self.check()                         # +$0 on the day, but $2,000 off the high
+        assert "SimA" not in st.account_stops
+        self.bal(49_500.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_open_pnl_counts_when_the_addon_streams_it(self, monkeypatch):
+        self.bal(50_000.0); self.save(start=50_000)
+        monkeypatch.setattr(st, "_bridge_fresh", lambda: True)
+        monkeypatch.setattr(st, "_bridge_book", {"ts": time.time(), "accounts": {
+            "SimA": {"cash": 50_000.0, "equity": 47_900.0, "positions": [("NQ MAR27", 1)]}}})
+        s = st.max_loss_status("SimA")
+        assert s["equity"] == 47_900.0 and s["open_counted"] and s["room"] == -100.0
+        self.check()
+        assert st.account_stops.get("SimA") == "hard"
+
+    def test_deposits_and_withdrawals_move_the_floor(self):
+        self.bal(50_000.0)
+        self.day(self.S, 50_000.0, adj=300.0)                     # moved in before the limit: inside its start
+        self.save(start=50_000)
+        self.day(self.S, 51_300.0, adj=1_300.0)                   # + $1,000 deposited since
+        self.bal(49_100.0)                                        # $1,900 down on trading, not $900
+        s = st.max_loss_status("SimA")
+        assert s["moved"] == 1_000.0 and s["floor"] == 49_000.0 and s["room"] == 100.0
+
+    def test_changing_the_amount_keeps_the_trail_a_new_kind_starts_over(self):
+        self.bal(50_000.0)
+        self.save(kind="intraday", start=50_000)
+        st._max_loss_update("SimA", peak=53_000.0, since="2026-12-10")
+        self.save(kind="intraday", start=50_000, amount=3000)
+        ml = st.get_max_loss("SimA")
+        assert ml["peak"] == 53_000.0 and ml["since"] == "2026-12-10" and ml["amount"] == 3000.0
+        self.save(kind="fixed", start=50_000)
+        ml = st.get_max_loss("SimA")
+        assert ml["peak"] is None and ml["since"] == self.S
+
+    def test_what_it_refuses(self):
+        self.bal(50_000.0)
+        assert not self.save(amount=-5)[0]
+        assert not self.save(kind="weekly")[0]
+        ok, msg = self.save(kind="eod", start=50_000, trail_stop=47_000)
+        assert not ok and "must be above the starting floor" in msg
+        st.session_current_balances.pop("SimA")
+        ok, msg = self.save()
+        assert not ok and "enter the starting balance" in msg
+
+    def test_blank_start_takes_the_current_balance_and_off_removes_it_lock_and_all(self):
+        self.bal(61_234.5)
+        assert self.save()[0]
+        assert st.get_max_loss("SimA")["start"] == 61_234.5
+        self.bal(59_000.0); self.check()
+        assert st.account_stops.get("SimA") == "hard"
+        ok, msg = self.save(kind="off")
+        assert ok and st.get_max_loss("SimA") is None and "SimA" not in st.account_stops
+
+    def test_saving_the_session_limits_leaves_the_max_loss_alone(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        st.set_account_limits("SimA", 500, "soft", -300, "hard")
+        assert st.get_max_loss("SimA")["amount"] == 2000.0
+
+    def test_the_web_rows_carry_it(self):
+        self.bal(50_000.0); self.save(start=50_000)
+        row = next(a for a in st.web_state()["accounts"] if a["name"] == "SimA")
+        assert row["max_loss"]["floor"] == 48_000.0 and row["max_loss"]["room"] == 2_000.0
+
+
+class TestAnEntrysCommissionStaysWithItsOwnTrade:
+    """Sunday 2026-12-20, end to end: one trade closed, the next entered
+    1.5 s later on the same account. Both reached NinjaTrader's realized
+    before the tail had read either line; the exit's row was cut first,
+    and the 2.5 s hold for the entry's line ran out before the line was
+    read — so the exit's row took the entry's $2.18 (−$6.54 for a scratch
+    that cost $4.36) and the next trade's row came up $2.18 short
+    (−$2.18). The rate is known; a move that is a whole commission more
+    than the rows owe is an entry's, and waits for it."""
+
+    D = "2026-12-21"
+    T0 = 1797800000.0
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Sim101"
+        st._nt_orders.clear(); st._nt_positions.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        st._fills_comm[("Sim101", "NQ")] = 2.18
+        self.cash, self.real = 50_000.0, 0.0
+        yield
+
+    def obs(self, positions, now, money=0.0):
+        self.cash, self.real = round(self.cash + money, 2), round(self.real + money, 2)
+        st._nt_tail_seen = now
+        st._pnl_observe(_plive(_prow("Sim101", self.cash, positions, realized=self.real)), now=now)
+
+    def fill(self, price, mp, oid, stamp, qty=1):
+        st._nt_tail_seen = stamp
+        return st._fills_on_execution("Sim101", "NQ MAR27", price, qty, mp, oid, stamp)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [(t["side"], t["qty"], t["pnl"]) for t in day["trades"] if t["account"] == "Sim101"]
+
+    def open_a(self, t):
+        self.obs([], t - 5)
+        self.fill(26600.0, "Long", "a-in", t)
+        self.obs([_ppos("NQ 03-27", 1, 26600.0)], t + 0.5, -2.18)
+        self.obs([_ppos("NQ 03-27", 1, 26600.0)], t + 4.0)                 # parked on A's lot
+        assert [lot["cost"] for lot in st._fills_lots[("Sim101", "NQ")]] == [-2.18]
+
+    # Up to FILLS_BOOK_GRACE_S: a line later than that is treated as
+    # missed and the lots re-seeded from the snapshot (its own tests).
+    @pytest.mark.parametrize("line_lag", [2.0, 3.0, 4.5])
+    def test_the_next_entrys_fee_is_not_the_exits(self, line_lag):
+        t = self.T0
+        self.open_a(t)
+        x = t + 30.0
+        self.obs([], x + 0.3, -2.18)                       # A's exit money (a scratch: its commission)
+        self.fill(26600.0, "Short", "a-out", x)            # A's exit line, read a second later
+        self.obs([_ppos("NQ 03-27", 1, 26600.0)], x + 1.6, -2.18)   # B's entry fee, B's line not read
+        k = 0
+        while x + 2.6 + k < x + 1.5 + line_lag:            # polls past the hold, B's line still unread
+            self.obs([_ppos("NQ 03-27", 1, 26600.0)], x + 2.6 + k)
+            k += 1.0
+        self.fill(26600.0, "Long", "b-in", x + 1.5)        # B's line at last
+        for j in range(6):
+            self.obs([_ppos("NQ 03-27", 1, 26600.0)], x + 2.0 + line_lag + j)
+        assert self.rows() == [("LONG", 1, -4.36)]                          # A: its own two commissions
+        assert [lot["cost"] for lot in st._fills_lots[("Sim101", "NQ")]] == [-2.18]   # B's fee on B
+        y = x + 60.0
+        self.fill(26600.0, "Short", "b-out", y)
+        self.obs([], y + 0.5, -2.18)
+        for j in range(4):
+            self.obs([], y + 3.0 + j)
+        assert self.rows() == [("LONG", 1, -4.36), ("LONG", 1, -4.36)]
+        assert round(sum(p for _, _, p in self.rows()), 2) == self.real
+        assert st._fills_comm[("Sim101", "NQ")] == 2.18                     # the rate never learned 2× a fee
+
+    def test_a_winning_exit_beside_the_next_entry_keeps_its_exact_dollars(self):
+        t = self.T0
+        self.open_a(t)
+        x = t + 30.0
+        self.obs([], x + 0.3, round(250.0 - 2.18, 2))      # +$250 gross, less its exit commission
+        self.fill(26612.5, "Short", "a-out", x)
+        self.obs([_ppos("NQ 03-27", 1, 26612.5)], x + 1.6, -2.18)
+        for k in range(4):
+            self.obs([_ppos("NQ 03-27", 1, 26612.5)], x + 2.6 + k)
+        self.fill(26612.5, "Long", "b-in", x + 1.5)
+        for j in range(6):
+            self.obs([_ppos("NQ 03-27", 1, 26612.5)], x + 7.0 + j)
+        assert self.rows() == [("LONG", 1, 245.64)]
+        assert [lot["cost"] for lot in st._fills_lots[("Sim101", "NQ")]] == [-2.18]
+
+    def test_with_no_entry_to_take_it_the_extra_fee_still_reaches_the_day(self):
+        """Nothing ever claims it — no entry line, no row. It is not lost:
+        once its window has passed it goes where a stray commission always
+        has, onto the last trade, flagged late, and the day adds up."""
+        t = self.T0
+        self.open_a(t)
+        x = t + 30.0
+        self.obs([], x + 0.3, -2.18)
+        self.fill(26600.0, "Short", "a-out", x)
+        self.obs([], x + 1.6, -2.18)                       # a fee nobody's line ever explains
+        for k in range(80):
+            self.obs([], x + 2.6 + 2 * k)
+        rows = self.rows()
+        day = st._pnl_month(self.D[:7])["days"][self.D]["trades"]
+        assert rows == [("LONG", 1, -6.54)] and day[0].get("late") is True
+        assert round(sum(p for _, _, p in rows), 2) == self.real
+
+
+class TestBackToBackTradesBeforeAnyRateIsKnown:
+    """End to end, 24 trades a minute on three accounts, each entry 0.2–3 s
+    after the previous exit: 18 of 72 rows $2.18 out, in pairs — an exit
+    $2.18 low, the next trade $2.18 high. No commission rate was ever
+    learned: the rate came only from an entry's dip waiting alone, and
+    back to back every entry's fee lands beside the previous exit's money.
+    With no rate, nothing took the next entry's fee back out of the move,
+    so each exit paid its successor's entry commission."""
+
+    D = "2026-12-21"
+    T0 = 1797800000.0
+    P = [("NQ 03-27", 1, 26600.0)]
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Leader"
+        st._nt_orders.clear(); st._nt_positions.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        self.cash, self.real = 50_000.0, 0.0
+        yield
+
+    def obs(self, held, now, money=0.0):
+        self.cash, self.real = round(self.cash + money, 2), round(self.real + money, 2)
+        st._nt_tail_seen = now
+        positions = [_ppos(*p) for p in self.P] if held else []
+        st._pnl_observe(_plive(_prow("Leader", self.cash, positions, realized=self.real)), now=now)
+
+    def fill(self, price, mp, oid, stamp, qty=1):
+        st._nt_tail_seen = stamp
+        return st._fills_on_execution("Leader", "NQ MAR27", price, qty, mp, oid, stamp)
+
+    def pnls(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [t["pnl"] for t in day["trades"] if t["account"] == "Leader"]
+
+    def a_then_b(self, t):
+        """A: in at t, out at t+1.7 (+$20 gross), both fees and the exit in
+        one move; B in at t+3.6, its fee in the next poll, its line read
+        after that poll; B out at t+7 (+$80 gross)."""
+        self.fill(26600.0, "Long", f"a-in{t}", t)
+        self.obs(True, t + 0.2)
+        self.obs(False, t + 2.2, round(-2.18 + 20 - 2.18, 2))
+        self.fill(26601.0, "Short", f"a-out{t}", t + 1.7)
+        self.obs(True, t + 4.2, -2.18)                       # B's fee; B's line not read yet
+        self.fill(26600.0, "Long", f"b-in{t}", t + 3.6)
+        self.obs(True, t + 6.2)
+        self.fill(26604.0, "Short", f"b-out{t}", t + 7.0)
+        self.obs(False, t + 8.2, round(80 - 2.18, 2))
+        for k in range(5):
+            self.obs(False, t + 10.2 + 2 * k)
+
+    def test_a_clean_round_trip_teaches_the_rate_and_the_next_pair_is_split_right(self):
+        t = self.T0
+        self.obs(False, t - 4)
+        self.fill(26600.0, "Long", "z-in", t)                 # entry and exit in one move, nothing else
+        self.obs(True, t + 0.2)
+        self.obs(False, t + 2.2, round(-2.18 + 20 - 2.18, 2))
+        self.fill(26601.0, "Short", "z-out", t + 1.5)
+        for k in range(3):
+            self.obs(False, t + 4.2 + 2 * k)
+        assert self.pnls() == [15.64]
+        assert st._fills_comm[("Leader", "NQ")] == 2.18       # both sides in the move: $4.36 / 2
+        self.a_then_b(t + 20)
+        assert self.pnls() == [15.64, 15.64, 75.64]
+        assert round(sum(self.pnls()), 2) == self.real
+
+    def test_the_very_first_pair_is_split_by_solving_for_one_rate(self):
+        """No trade before it to learn from: A's exit move holds A's two
+        fees and B's one, A's fills say what A made, so the $6.54 short is
+        three commissions of $2.18 — one of them B's."""
+        t = self.T0
+        self.obs(False, t - 4)
+        self.a_then_b(t)
+        assert self.pnls() == [15.64, 75.64]
+        assert st._fills_comm[("Leader", "NQ")] == 2.18
+        assert round(sum(self.pnls()), 2) == self.real
+
+    def test_a_round_trip_with_another_entry_in_its_move_teaches_nothing_from_it(self):
+        """The rate is only learned where nothing else can be in the move."""
+        t = self.T0
+        self.obs(False, t - 4)
+        self.fill(26600.0, "Long", "a-in", t)
+        self.obs(True, t + 0.2)
+        self.fill(26601.0, "Short", "a-out", t + 1.7)
+        self.fill(26600.0, "Long", "b-in", t + 1.9)           # B in before the money moved at all
+        self.obs(True, t + 2.2, round(-2.18 + 20 - 2.18 - 2.18, 2))
+        for k in range(4):
+            self.obs(True, t + 4.2 + 2 * k)
+        assert self.pnls() == [15.64]                          # solved: B's fee parked on B
+        assert [lot["cost"] for lot in st._fills_lots[("Leader", "NQ")]] == [-2.18]
+        assert st._fills_comm[("Leader", "NQ")] == 2.18       # from the solve, not from a guess at A alone
+
+    def test_an_exit_whose_entry_fee_was_parked_teaches_its_exit_side_only(self):
+        t = self.T0
+        self.obs(False, t - 4)
+        self.fill(26600.0, "Long", "a-in", t)
+        self.obs(True, t + 0.5, -2.40)                         # the entry's fee waits alone: parked, learned
+        self.obs(True, t + 4.0)
+        assert st._fills_comm[("Leader", "NQ")] == 2.40
+        self.fill(26601.0, "Short", "a-out", t + 30)
+        self.obs(False, t + 30.5, round(20 - 2.40, 2))
+        for k in range(3):
+            self.obs(False, t + 32.5 + 2 * k)
+        assert self.pnls() == [15.20]
+        assert st._fills_comm[("Leader", "NQ")] == 2.40       # $2.40 on the exit side: unchanged
+
+
+class TestTheLogSecondsBehindTheSnapshot:
+    """End to end, 2026-12-21: three accounts trading back to back, an
+    entry every 4-5 s, NinjaTrader's log reaching the file up to 4 s after
+    the snapshot has the fill. Each test is one of the traces that came out
+    wrong, replayed poll by poll: the snapshot and its realized as the
+    bridge sent them, each fill's line when the tail read it."""
+
+    D = "2026-12-21"
+    T0 = 1797817450.0
+    I = "NQ 03-27"
+
+    @pytest.fixture(autouse=True)
+    def _arm(self, monkeypatch):
+        st.active_account = "Leader"
+        st._nt_orders.clear(); st._nt_positions.clear()
+        monkeypatch.setattr(st, "get_session_id", lambda now_et=None: self.D)
+        self.cash, self.real = 50_000.0, 0.0
+        yield
+
+    def obs(self, now, px=None, money=0.0):
+        """One poll: long 1 at `px`, or flat."""
+        self.cash, self.real = round(self.cash + money, 2), round(self.real + money, 2)
+        st._nt_tail_seen = now
+        pos = [_ppos(self.I, 1, px)] if px else []
+        st._pnl_observe(_plive(_prow("Leader", self.cash, pos, realized=self.real)), now=now)
+
+    def fill(self, stamp, price, mp, oid):
+        st._nt_tail_seen = stamp
+        return st._fills_on_execution("Leader", "NQ MAR27", price, 1, mp, oid, stamp)
+
+    def rows(self):
+        day = st._pnl_month(self.D[:7])["days"].get(self.D) or {"trades": []}
+        return [t for t in day["trades"] if t["account"] == "Leader"]
+
+    def pnls(self):
+        return [r["pnl"] for r in self.rows()]
+
+    def test_a_later_exit_in_the_moves_is_not_paid_to_the_row_waiting(self):
+        """Spice in at :54.35, out at :55.84 (−$5 gross), its line read 4 s
+        late; Cooldown in at :58.82 and out at :00.43 (−$5), Sides in at
+        :01.97. At :02.07 the lots held Cooldown's +1 (its exit unread) and
+        the snapshot Sides' +1: the same size, so the moves were all paid to
+        Spice — −$18.72 for a −$9.36 trade — and Cooldown and Sides read
+        −$6.97 and −$4.57 to make up for it."""
+        st._fills_comm[("Leader", "NQ")] = 2.18
+        t = self.T0
+        self.obs(t + 2.0)
+        self.fill(t + 4.35, 26602.25, "Long", "spice-in")
+        self.obs(t + 6.06, None, -9.36)                      # Spice in AND out: both fees, −$5
+        self.obs(t + 8.06)
+        self.obs(t + 10.07, 26602.0, -2.18)                  # Cooldown in: its fee
+        self.fill(t + 5.84, 26602.0, "Short", "spice-out")   # Spice's exit line, 4 s late
+        self.fill(t + 8.82, 26602.0, "Long", "cooldown-in")
+        self.obs(t + 12.07, 26601.75, -9.36)                 # Cooldown out (−$7.18), Sides in (−$2.18)
+        assert self.pnls() == [-9.36]                        # Spice: its own two fees and −$5
+        self.obs(t + 14.08, None, -7.18)                     # Sides out
+        self.fill(t + 10.43, 26601.75, "Short", "cooldown-out")
+        self.fill(t + 11.97, 26601.75, "Long", "sides-in")
+        self.fill(t + 13.56, 26601.5, "Short", "sides-out")
+        for k in range(6):
+            self.obs(t + 16.08 + 2 * k)
+        assert self.pnls() == [-9.36, -9.36, -9.36]
+        assert round(sum(self.pnls()), 2) == self.real
+        assert not any(r.get("late") or r.get("approx") or r.get("unseen") for r in self.rows())
+
+    def test_an_entry_out_of_its_window_still_has_its_fee_among_the_moves(self):
+        """Spice in at :94.81, out at :97.34 (+$80), its exit line read
+        4.6 s late; Cooldown in at :00.88, out at :02.75 (+$80). When
+        Spice's row was cut its entry was 8 s old — out of the entry
+        window — and its fee, waiting since :94.93, went to the late path:
+        added to Spice's row, then written over when the row's own money
+        was split. Both rows read $76.73 and the $2.18 turned up at the
+        settle-up, on the last trade of the day."""
+        st._fills_comm[("Leader", "NQ")] = 2.18
+        t = self.T0
+        self.obs(t - 8.0)
+        self.fill(t - 5.19, 26606.25, "Long", "spice-in")
+        self.obs(t - 5.07, 26606.25, -2.18)                  # Spice's fee
+        self.obs(t - 3.07, 26606.25)
+        self.obs(t - 1.07, None, 77.82)                      # Spice out, line not read
+        self.obs(t + 0.94, 26610.25, -2.18)                  # Cooldown in, line not read
+        self.fill(t - 2.66, 26610.25, "Short", "spice-out")
+        self.fill(t + 0.88, 26610.25, "Long", "cooldown-in")
+        self.obs(t + 2.94, None, 77.82)                      # Cooldown out
+        self.fill(t + 2.75, 26614.25, "Short", "cooldown-out")
+        for k in range(6):
+            self.obs(t + 4.94 + 2 * k)
+        assert self.pnls() == [75.64, 75.64]
+        assert round(sum(self.pnls()), 2) == self.real
+        assert not any(r.get("late") or r.get("approx") for r in self.rows())
+
+    def test_late_money_on_a_row_still_waiting_survives_its_own_money(self):
+        """A dollar that reached realized in a poll of its own and waited out
+        its window with nothing to take it goes, by the late path, to the
+        account's last trade — here a row still waiting for its exit money.
+        It was added to the row's estimate, which the exit money then wrote
+        over: the dollar was gone from the rows until the settle-up put it
+        on whatever trade was last by then."""
+        st._fills_comm[("Leader", "NQ")] = 2.18
+        t = self.T0
+        self.obs(t - 5)
+        self.fill(t, 26600.0, "Long", "a-in")
+        self.obs(t + 0.5, 26600.0, -2.18)
+        self.obs(t + 4.0, 26600.0)                           # parked on A's lot
+        self.obs(t + 24.0, 26600.0, -1.0)                    # a stray dollar
+        self.fill(t + 30.0, 26604.0, "Short", "a-out")       # A's row; its money is slow
+        self.obs(t + 30.5)
+        self.obs(t + 32.5)                                   # the dollar's window is over: late, onto A
+        (a,) = self.rows()
+        assert a["late"] and a["pnl"] == round(80 - 4.36 - 1.0, 2)
+        self.obs(t + 34.5, None, round(80 - 2.18, 2))        # A's exit money
+        self.fill(t + 40.0, 26604.0, "Long", "b-in")
+        self.obs(t + 40.5, 26604.0, -2.18)
+        self.obs(t + 44.0, 26604.0)
+        self.fill(t + 60.0, 26608.0, "Short", "b-out")
+        self.obs(t + 60.5, None, round(80 - 2.18, 2))
+        for k in range(30):
+            self.obs(t + 62.5 + 2 * k)
+        assert self.pnls() == [round(80 - 4.36 - 1.0, 2), 75.64]   # the dollar stayed on A
+        assert round(sum(self.pnls()), 2) == self.real
+
+    def test_a_new_lot_gets_its_own_grace_before_it_is_dropped(self):
+        """At :69 the lots held Sides (its exit unread) and the snapshot
+        was flat. By :73 Sides' exit and Spice's entry had both been read
+        and Spice had already closed on the snapshot: lots +1, snapshot 0
+        again — a different lot, the same count. Timed from :69, the Spice
+        lot was dropped at :75 as "no exit logged"; its exit line came a
+        second later, opened a phantom short, and every trade after it was
+        paired with the one before it: $0.00 rows carrying only fees."""
+        st._fills_comm[("Leader", "NQ")] = 2.18
+        t = self.T0
+        self.obs(t - 6)
+        self.fill(t - 4.32, 26596.75, "Long", "sides-in")
+        self.obs(t - 3.0, 26596.75, -2.18)
+        self.obs(t - 1.0, 26596.75)
+        self.obs(t + 1.0, 26596.75)                          # Sides' fee parked
+        self.obs(t + 19.04, None, -82.18)                    # Sides out (−$80), line not read
+        self.obs(t + 21.04)
+        self.fill(t + 18.17, 26592.75, "Short", "sides-out")
+        self.fill(t + 21.15, 26592.75, "Long", "spice-in")
+        self.obs(t + 23.04, None, round(80 - 4.36, 2))       # Spice in and out, its exit unread
+        self.obs(t + 25.05)                                  # 6 s since :19.04 — but a new lot since :23
+        assert [l["strategy"] for l in st._fills_lots.get(("Leader", "NQ")) or []] == [""]
+        self.fill(t + 22.9, 26596.75, "Short", "spice-out")  # Spice's exit line, at last
+        for k in range(6):
+            self.obs(t + 27.05 + 2 * k)
+        assert [(r["side"], r["pnl"]) for r in self.rows()] == [("LONG", -84.36), ("LONG", 75.64)]
+        assert ("Leader", "NQ") not in st._fills_lots
+        assert round(sum(self.pnls()), 2) == self.real
+
+    def test_a_rise_among_the_moves_is_never_parked_as_a_commission(self, monkeypatch):
+        """No rate known yet. Cooldown in, then out (+$5) with its line
+        late, then Sides in: −$2.18, +$2.82, −$2.18. The lots (Cooldown,
+        exit unread) and the snapshot (Sides) were both +1, so the −$1.54
+        was parked on Cooldown's lot as its "commission" and taught as the
+        rate — and every trade after it priced at $1.54 a side. (The
+        snapshot's own reading of the rate is off here: it would know the
+        rate by Sides' entry, and this is about the guard without it.)"""
+        monkeypatch.setattr(st, "_fills_rate_from_snapshot", lambda *a: None)
+        t = self.T0
+        self.obs(t - 4)
+        self.fill(t + 0.0, 26599.25, "Long", "cd-in")
+        self.obs(t + 0.7, 26599.25, -2.18)                   # Cooldown's fee
+        self.obs(t + 2.7, None, 2.82)                        # Cooldown out (+$5), line not read
+        self.obs(t + 4.7, 26599.5, -2.18)                    # Sides in, line not read
+        self.obs(t + 6.7, 26599.5)
+        assert ("Leader", "NQ") not in st._fills_comm
+        self.fill(t + 2.38, 26599.5, "Short", "cd-out")
+        self.fill(t + 4.24, 26599.5, "Long", "sides-in")
+        for k in range(5):
+            self.obs(t + 8.7 + 2 * k, 26599.5)
+        assert self.pnls() == [0.64]                          # $5 less its own two commissions
+        assert [l["cost"] for l in st._fills_lots[("Leader", "NQ")]] == [-2.18]
+        assert st._fills_comm[("Leader", "NQ")] == 2.18
+
+    def test_with_no_rate_yet_the_money_waits_for_the_unread_entry(self, monkeypatch):
+        """No rate known, the first trade of the account: out at :75.0 with
+        the next entry's fee in the snapshot at :78.8 and its line not
+        read. Paid at once, the first trade took that fee (−$1.54 for a $5
+        trade less $4.36). Held while the book is unsure, the entry's line
+        turns up and the move is split at one rate. (Without the snapshot's
+        own reading of the rate, which would have it by B's entry.)"""
+        monkeypatch.setattr(st, "_fills_rate_from_snapshot", lambda *a: None)
+        t = self.T0
+        self.obs(t - 4)
+        self.fill(t + 0.0, 26600.0, "Long", "a-in")
+        self.obs(t + 1.8, 26600.0, -2.18)
+        self.obs(t + 3.8, None, 2.82)                        # A out (+$5)
+        self.fill(t + 2.05, 26600.25, "Short", "a-out")
+        self.obs(t + 5.8, 26600.25, -2.18)                   # B in, its line not read
+        assert self.pnls() == [5.0]                           # waiting: nothing paid yet
+        self.fill(t + 5.4, 26600.25, "Long", "b-in")         # read 1.5 s late
+        for k in range(4):
+            self.obs(t + 7.8 + 2 * k, 26600.25)
+        assert self.pnls() == [0.64]
+        assert [l["cost"] for l in st._fills_lots[("Leader", "NQ")]] == [-2.18]
+        assert st._fills_comm[("Leader", "NQ")] == 2.18
+
+    def test_the_snapshot_teaches_the_rate_from_two_clean_entries(self):
+        """Flat to long 1 between two polls with realized $2.18 lower, twice:
+        that is the entry's fee, whatever the log has been read. A reading
+        spoiled by a round trip inside the poll does not count until a
+        second one agrees with it."""
+        t = self.T0
+        self.obs(t - 4)
+        self.obs(t + 0.0, 26600.0, round(-2.18 - 2.18 - 2.18, 2))   # in, out and in again inside one poll
+        self.obs(t + 2.0, None, round(10.0 - 2.18, 2))
+        assert ("Leader", "NQ") not in st._fills_comm
+        self.obs(t + 4.0, 26601.0, -2.18)                    # a clean entry: one reading
+        self.obs(t + 6.0, None, round(-5.0 - 2.18, 2))
+        assert ("Leader", "NQ") not in st._fills_comm
+        self.obs(t + 8.0, 26600.0, -2.18)                    # a second, the same to the cent
+        assert st._fills_comm[("Leader", "NQ")] == 2.18
+        self.obs(t + 10.0, None, round(5.0 - 2.18, 2))
+        self.obs(t + 12.0, 26600.0, -1.09)                   # a known rate is not re-taught from here
+        self.obs(t + 14.0, None)
+        self.obs(t + 16.0, 26600.0, -1.09)
+        assert st._fills_comm[("Leader", "NQ")] == 2.18
