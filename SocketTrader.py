@@ -17096,9 +17096,16 @@ def _pnl_settle_late(account: str, amount: float, date: str,
     if any(not _fills_row_can_take(r, float(r.get("pnl") or 0.0) + share)
            for r, share in zip(rows, shares)):
         return False if defer else _pnl_unseen_row(account, amount, date, trades, ts, shape)
+    waiting = _fills_wait.get(account) or []
     for r, share in zip(rows, shares):
         r["pnl"] = round(r["pnl"] + share, 2)
         r["late"] = True
+        if any(r is w for _, w in waiting):
+            # Its own money is still to come, and is written over the
+            # estimate when it does: carried as cost, as an entry's fee
+            # parked on its lot is, this survives that (it was lost there,
+            # and turned up again only at the settle-up, on the last row).
+            r["cost"] = round(float(r.get("cost") or 0.0) + share, 4)
     return True
 
 
@@ -18303,6 +18310,7 @@ FILLS_PARK_HOLD_S = 2.5          # a commission-sized dip waits this long for an
 FILLS_POOL_HOLD_S = 3.0          # realized covering more than the rows waiting waits this long for the rest
 FILLS_LATE_COST_AGE_S = 120.0    # a lot entered longer ago than this is not what a stray fee paid for
 _fills_money: dict[str, list[tuple[float, float]]] = {}   # account -> (ts, $) realized moves with nothing to take them yet
+_fills_unsure: dict[str, float] = {}   # account -> last time rows were paid a move that may have held another entry's fee
 
 
 def _fills_in_flight(account: str, ts: float) -> bool:
@@ -18463,6 +18471,10 @@ def _fills_pool_overshoots(account: str, rows: list[dict], pool: float) -> bool:
 
 
 def _fills_entry_fee_unread(account: str, rows: list[dict], pool: float) -> bool:
+    return _fills_unread_entry_fee(account, rows, pool) != 0.0
+
+
+def _fills_unread_entry_fee(account: str, rows: list[dict], pool: float) -> float:
     """Is there a commission in this realized move that these rows do not
     owe — an entry whose fill line the tail has not read yet?
 
@@ -18475,23 +18487,246 @@ def _fills_entry_fee_unread(account: str, rows: list[dict], pool: float) -> bool
     better than it was when it closes. What the rows owe is known exactly —
     their exits' commission, plus their entries' where not yet parked —
     and commissions come in whole contracts: a remainder that is a whole
-    number of this account's per-contract rate is an entry on its way."""
+    number of this account's per-contract rate is an entry on its way.
+
+    Returns that fee as the (negative) dollars it is, or 0.0."""
     owed = total = 0.0
     for r in rows:
         g, rate = _fills_cash_gross(r), _fills_comm.get((account, r.get("symbol")))
         if g is None or not rate:
-            return False
+            return 0.0
         q = abs(int(r.get("qty") or 0)) or 1
         owed += rate * q + max(0.0, rate * q + float(r.get("cost") or 0.0))
         total += g
     extra = round(total - pool - owed, 2)
     if extra < 0.2:
-        return False
+        return 0.0
     for rate in {v for (a, _r), v in _fills_comm.items() if a == account and v}:
         k = round(extra / rate)
         if 1 <= k <= 40 and abs(extra - k * rate) <= 0.03:
-            return True
-    return False
+            return -extra
+    return 0.0
+
+
+def _fills_learn_round_trip(account: str, row: dict, pool: float,
+                            opened: list[tuple], pend: list[tuple]) -> None:
+    """Learn the commission rate from a trade whose money is unambiguous:
+    one row, the book agreeing with the snapshot, and no entry in the
+    window but the row's own. What its prices made less what realized
+    moved is exactly its commission — both sides when its own entry's fee
+    is in this move (entered inside the window, nothing parked), the exit
+    alone when the entry's fee was parked on it already.
+
+    The rate used to be learned only from an entry's dip waiting out
+    FILLS_PARK_HOLD_S with no exit row in sight. An account trading
+    back to back never has that: every entry's fee lands beside the
+    previous trade's exit money. With no rate there is nothing to take the
+    next entry's fee back out of a move, so each exit paid its successor's
+    entry commission — every other row $2.18 low, the next $2.18 high
+    (end to end, 24 trades a minute on three accounts: 18 of 72 rows)."""
+    if _fills_book_unsure(account):
+        return
+    g = _fills_cash_gross(row)
+    q = abs(int(row.get("qty") or 0))
+    root = row.get("symbol")
+    if g is None or not q or not row.get("fills") or not root:
+        return
+    t_in = float(row.get("opened_ts") or 0.0)
+    if t_in <= _fills_unsure.get(account, 0.0):
+        return                       # its entry's fee may have gone to the trade before it
+    own = [e for e in opened if e[1] == root and abs(e[0] - t_in) < 0.5]
+    if len(opened) != len(own):
+        return                       # another entry's fee may be in this move
+    if sum(abs(int(e[2])) for e in own) not in (0, q):
+        return                       # a partial exit of a bigger entry: whose fees are in it is not known
+    # Money from before this trade went in is not this trade's.
+    if any(t < t_in - 1.0 for t, _ in pend):
+        return
+    parked = float(row.get("cost") or 0.0)
+    if parked and not own:
+        sides = q                    # its entry's fee is on the row already
+    elif own and not parked:
+        sides = 2 * q                # entered inside the window: both fees are in this move
+    else:
+        return                       # where its entry's fee went is not known
+    _fills_teach_rate(account, root, round((g - pool) / sides, 4))
+
+
+_fills_rate_seen: dict[tuple[str, str], float] = {}   # (account, ROOT) -> a first reading, waiting for a second
+
+
+def _fills_rate_from_snapshot(account: str, before: dict[str, int], after: dict[str, int],
+                              dreal: float | None) -> None:
+    """Learn a market's commission from the snapshot alone, where no rate is
+    known yet: between two polls one market went from flat to held, nothing
+    else moved, and realized dipped by a commission's worth. That dip is
+    the entry's fee — whatever the log has or has not been read yet, which
+    is exactly when the fills engine cannot tell (an account trading back to
+    back with its log seconds behind never let an entry's fee wait alone,
+    so it never learned a rate, and with no rate a move cannot be shared
+    out by commissions). Taken only when a second such reading agrees to
+    the cent: a round trip that fitted inside one poll, or an exit's money
+    a poll late, is not a rate twice."""
+    if dreal is None or dreal >= 0:
+        return
+    moved = [r for r in set(before) | set(after) if before.get(r, 0) != after.get(r, 0)]
+    if len(moved) != 1:
+        return
+    root = moved[0]
+    if before.get(root, 0) or not after.get(root, 0) or _fills_comm.get((account, root)):
+        return
+    per = round(-dreal / abs(after[root]), 4)
+    if not 0 < per <= FILLS_MAX_COMM_PER_SIDE:
+        return
+    first = _fills_rate_seen.get((account, root))
+    if first is not None and abs(per - first) <= 0.011:
+        _fills_rate_seen.pop((account, root), None)
+        _fills_teach_rate(account, root, per)
+    else:
+        _fills_rate_seen[(account, root)] = per
+
+
+def _fills_teach_rate(account: str, root: str | None, per: float) -> None:
+    """Take `per` ($/contract/side) as this market's commission: as it is
+    when nothing is known yet, blended in when within a quarter of what
+    is — two fees in one move, or a fee and a stray cent, is not a rate,
+    and taught as one it prices every trade after it wrong."""
+    global _fills_dirty
+    if not root or not 0 < per <= FILLS_MAX_COMM_PER_SIDE:
+        return
+    old = _fills_comm.get((account, root))
+    if old is None:
+        _fills_comm[(account, root)] = round(per, 4)
+    elif 0.75 * old <= per <= 1.25 * old:
+        _fills_comm[(account, root)] = round(old * 0.7 + per * 0.3, 4)
+    else:
+        return
+    _fills_dirty = True
+
+
+def _fills_solve_rate(account: str, rows: list[dict], pool: float,
+                      entries: list[tuple[dict, str, int]], known: list[tuple]) -> float:
+    """The per-contract commission in this move when no rate is known yet
+    for its market, or 0.0.
+
+    The rows' fills say exactly what their exits made; the move is that
+    less every commission in it — each row's exit, each row's entry where
+    it entered inside the window and nothing was parked on it, and the
+    still-open `entries` that filled in the same move. One market, one
+    rate: the shortfall over the number of sides is it. Only when every
+    side is accounted for: a row whose entry's fee went somewhere unknown,
+    two markets, or a book still disagreeing with the snapshot (a line not
+    read yet) leaves nothing to solve."""
+    if _fills_book_unsure(account):
+        return 0.0
+    roots = {root for _, root, _ in entries} | {r.get("symbol") for r in rows}
+    if len(roots) != 1:
+        return 0.0
+    root = next(iter(roots))
+    gross, sides = 0.0, 0
+    for r in rows:
+        g, q = _fills_cash_gross(r), abs(int(r.get("qty") or 0))
+        if g is None or not q or not r.get("fills"):
+            return 0.0
+        gross += g
+        t_in = float(r.get("opened_ts") or 0.0)
+        if t_in <= _fills_unsure.get(account, 0.0):
+            return 0.0               # its entry's fee may have gone to the trade before it
+        if any(abs(float(lot.get("ts") or 0.0) - t_in) < 0.5 for lot, _, _ in entries):
+            return 0.0               # a partial exit: the lot still open is this row's own entry
+        own = sum(abs(int(e[2])) for e in known if e[1] == root and abs(e[0] - t_in) < 0.5)
+        if float(r.get("cost") or 0.0):
+            sides += q                   # its entry's fee is on the row already
+        elif own == q:
+            sides += 2 * q               # its entry's fee is among the moves
+        else:
+            return 0.0
+    sides += sum(abs(int(q)) for _, _, q in entries)
+    per = round((gross - pool) / sides, 4) if sides else 0.0
+    return per if 0 < per <= FILLS_MAX_COMM_PER_SIDE else 0.0
+
+
+def _fills_entries_behind(account: str, pend: list[tuple[float, float]]) -> list[tuple]:
+    """The entries whose fees can still be among these moves: looked up
+    past FILLS_ENTRY_COMM_WINDOW_S — a trade held a few seconds with the log
+    a few seconds behind has its row cut after its entry has aged out of
+    that window, its fee still waiting here — but not one that filled well
+    before the oldest move kept."""
+    if not pend:
+        return []
+    since = pend[0][0] - (2 * PNL_TRACK_INTERVAL + 1.0)
+    return [e for e in _fills_entries.get(account) or [] if e[0] >= since]
+
+
+def _fills_exact_moves(account: str, rows: list[dict], pend: list[tuple[float, float]]) -> tuple | None:
+    """The realized moves, in the order they reached the snapshot, that add
+    up to exactly what these rows are owed — or None.
+
+    With the commission rate known, a row's money is known to the cent: its
+    fills' gross, less its exit's commission, less its entry's where that
+    was not parked on it (it entered inside the window). Entries still open
+    whose fills came before a move paid their commission out of it. So walk
+    the moves in order, adding in the fees of the entries filled by then:
+    the furthest point where the total is what the rows are owed is where
+    their money ends. What comes after is someone else's — a later exit
+    whose line the tail has not read, the next entry's fee — and waits for
+    its own row or lot.
+
+    Taking every move there was instead, the snapshot a fill or two ahead
+    of the log handed a later trade's money to the row that happened to be
+    waiting, whenever the lots and the snapshot showed the same size by
+    coincidence (an exit unread, the next entry's position already up):
+    −$18.72 on a −$9.36 trade, and the trades after it short to match
+    (end to end, 2026-12-21, the log 4 s behind).
+
+    Returns (moves taken, their total less the parked fees' share, the
+    (lot, fee) pairs to park, the entries settled). None where any row's
+    money cannot be known exactly — no rate, a position adopted at a
+    restart, a partial exit of a bigger entry, an entry whose fee went
+    somewhere unknown — and the caller decides as before."""
+    if not pend:
+        return None
+    known = _fills_entries_behind(account, pend)
+    owed = 0.0
+    done: list[tuple] = []
+    for r in rows:
+        g, q, root = _fills_cash_gross(r), abs(int(r.get("qty") or 0)), r.get("symbol")
+        rate = _fills_comm.get((account, root))
+        if g is None or not q or not rate or not r.get("fills"):
+            return None
+        t_in = float(r.get("opened_ts") or 0.0)
+        own = [e for e in known if e[1] == root and abs(e[0] - t_in) < 0.5]
+        n_own = sum(abs(int(e[2])) for e in own)
+        if float(r.get("cost") or 0.0):
+            owed += g - rate * q             # its entry's fee is on the row already
+        elif n_own == q:
+            owed += g - 2 * rate * q         # its entry's fee is among the moves
+        else:
+            return None
+        done.extend(own)
+    used: set[int] = set()
+    ents = []
+    for e in sorted(known, key=lambda e: e[0]):
+        if e in done:
+            continue
+        t, root, q = e
+        rate = _fills_comm.get((account, root))
+        lot = _fills_lot_for_entry(account, root, t, used)
+        if lot is not None and rate and not float(lot.get("cost") or 0.0):
+            ents.append((t, lot, rate * abs(int(q)), e))
+    best = None
+    total, prev = 0.0, float("-inf")
+    for k, (tk, d) in enumerate(pend, 1):
+        total += d
+        # An entry filled just before this move reached the snapshot may
+        # book its fee into the next one: tried with and without it.
+        for fees in ([x for x in ents if x[0] <= tk], [x for x in ents if x[0] <= prev]):
+            pool = round(total + sum(x[2] for x in fees), 2)
+            if abs(pool - round(owed, 2)) <= 0.02:
+                best = (k, pool, [(x[1], x[2]) for x in fees], done + [x[3] for x in fees])
+                break
+        prev = tk
+    return best
 
 
 def _fills_split_by_fills(account: str, rows: list[dict], pool: float) -> bool:
@@ -18584,15 +18819,30 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         # row. Hold the money a poll so the rest of the order joins first.
         _fills_money[account] = pend[-16:]
         return False
+    rest: list[tuple[float, float]] = []
+    taken = pend
+    exact = None
+    unpriced: list[tuple[dict, str, int]] = []
     if waiting:
+        rows = [r for _, r in waiting]
+        pool = dreal
+        park: list[tuple[dict, float]] = []
+        solved = 0.0
+        # Where the rate is known, what these rows are owed is known to the
+        # cent; the moves since they were cut, taken in order, either add
+        # up to it at some point or they do not.
+        exact = _fills_exact_moves(account, rows, pend)
+    if exact is not None:
+        k, pool, park, _done = exact
+        taken, rest = pend[:k], pend[k:]
+        fits = True
+    elif waiting:
         # An entry in the same window whose lots are STILL open paid its
         # commission out of this delta too: take the known rate back out
         # and park it on that lot, so the rows share only what the exits
         # made. An entry that already closed inside the window (a
         # one-second stop-out) is part of a row here, and its commission
         # belongs in that row.
-        pool = dreal
-        park: list[tuple[dict, float]] = []
         used: set[int] = set()
         for t, root, q in opened:
             rate = _fills_comm.get((account, root))
@@ -18600,11 +18850,30 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             if lot is not None and rate:
                 pool += rate * q
                 park.append((lot, rate * q))
-        rows = [r for _, r in waiting]
+            elif lot is not None:
+                unpriced.append((lot, root, q))
+        if unpriced and not park:
+            # No rate known yet for this market: what the move is short of
+            # these rows' fills is commission, at one rate per contract —
+            # theirs and the new entries' alike.
+            solved = _fills_solve_rate(account, rows, dreal, unpriced, _fills_entries_behind(account, pend))
+            if solved:
+                for lot, _root, q in unpriced:
+                    pool += solved * q
+                    park.append((lot, solved * q))
         if age < FILLS_PARK_HOLD_S and _fills_entry_fee_unread(account, rows, pool):
             # An entry filled in this same move and its line is not read
             # yet: wait a poll for its lot, so its fee is parked on IT
             # (above) and the exits are paid what the exits made.
+            _fills_money[account] = pend[-16:]
+            return False
+        if (_fills_book_unsure(account)
+                and not all(_fills_comm.get((account, r.get("symbol"))) for r in rows)
+                and ts - min(t for t, _ in waiting) < FILLS_MONEY_WINDOW_S - 1.5 * PNL_TRACK_INTERVAL):
+            # No rate known yet and a fill still unread: nothing will be
+            # able to take that fill's commission back out of the rows
+            # later, so wait for its line — while the rows are young
+            # enough to still be waiting when it comes.
             _fills_money[account] = pend[-16:]
             return False
         if age < FILLS_POOL_HOLD_S and _fills_pool_overshoots(account, rows, pool):
@@ -18631,9 +18900,39 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
         if not fits and park and _fills_rows_fit(account, rows, dreal):
             pool, park, fits = dreal, [], True      # the entries' commissions are not in this move
     if waiting and fits:
-        _fills_money.pop(account, None)
+        if exact is None and (_fills_book_unsure(account) or (unpriced and not solved)):
+            # Paid with a fill still unread (the book and the snapshot
+            # disagree) or an entry's fee with no rate to take it out: this
+            # move may hold the next entry's commission. Nothing entered by
+            # now can teach the rate from its own round trip.
+            _fills_unsure[account] = ts
+        if rest:
+            # Moves after the ones these rows add up to: a later exit whose
+            # line is not read yet, the next entry's fee. They wait for
+            # their own row or lot.
+            _fills_money[account] = rest[-16:]
+        else:
+            _fills_money.pop(account, None)
+        fee = _fills_unread_entry_fee(account, rows, pool)
+        if fee:
+            # The hold for the entry's line ran out with the line still
+            # unread (the log a few seconds behind the snapshot): the rows
+            # are paid what THEY owe, and the entry's fee is held back as
+            # money of its own — parked on that entry's lot when its line
+            # arrives, or, claimed by nothing, left to the settle-up like
+            # any other. Handed to the rows, the exit read one commission
+            # worse and the next trade one better (Sunday 2026-12-20, end
+            # to end: −$6.54 and −$2.18 for two $4.36 scratches).
+            pool = round(pool - fee, 2)
+            # Its window runs from when it reached the snapshot, not from
+            # now: a fee no entry ever claims is not held past its time.
+            _fills_money[account] = [(max(t for t, _ in taken), fee)] + rest[-15:]
+            logger.info(f"FILLS  {account}: ${fee:+,.2f} of this move is an entry's commission these "
+                        f"exits do not owe — held for that entry")
         for lot, amount in park:
             lot["cost"] = round(float(lot.get("cost") or 0.0) - amount, 4)
+        if solved and park:
+            _fills_teach_rate(account, rows[0].get("symbol"), solved)
         if len(rows) == 1:
             r = rows[0]
             # NinjaTrader's dollars for this exit, less what its first-in-
@@ -18641,6 +18940,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             # make: the row's own gross, minus the commission actually paid.
             r["pnl"] = round(pool - float(r.get("nt_delta") or 0.0) + float(r.get("cost") or 0.0), 2)
             r["approx"] = False
+            if not park and not fee:
+                _fills_learn_round_trip(account, r, pool, opened, taken)
         elif not _fills_split_by_fills(account, rows, pool):
             # Reached only with a row that has no price-based gross (a
             # position adopted at a restart): nothing to hold the split to.
@@ -18659,7 +18960,8 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             if any(r0 is r for r in rows):
                 _fills_last_row.pop(key, None)
         _fills_wait[account] = []
-        _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in opened]
+        done = exact[3] if exact is not None else opened
+        _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in done]
         _pnl_dirty = True
         _fills_dirty = True
         return True
@@ -18678,9 +18980,19 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
                 if ts - t <= FILLS_ENTRY_COMM_WINDOW_S + FILLS_PARK_HOLD_S + PNL_TRACK_INTERVAL]
     total_q = sum(q for _, _, q in parkable) or 1
     held_long_enough = age >= FILLS_PARK_HOLD_S
-    book_quiet = not any(k[0] == account for k in _fills_mismatch)
+    # Every move a dip — a rise is an exit's money, never a commission —
+    # and, where the rate is known, the size of these entries' fees: three
+    # moves of −$2.18 are an entry, a scratch exit and the next entry,
+    # not one entry's $6.54. Where it is not known, what is parked here is
+    # also what the rate is learned from, so the book must not merely
+    # match the snapshot in size by coincidence either.
+    rates = [_fills_comm.get((account, root)) for _, root, _ in parkable]
+    owed = sum(r * q for r, (_, _, q) in zip(rates, parkable)) if parkable and all(rates) else 0.0
+    book_quiet = not (_fills_book_unsure(account) if not owed
+                      else any(k[0] == account for k in _fills_mismatch))
+    fee_sized = all(d < 0 for _, d in pend) and (not owed or 0.75 <= abs(dreal) / owed <= 1.25)
     if (parkable and dreal < 0 and abs(dreal) / total_q <= FILLS_MAX_COMM_PER_SIDE
-            and held_long_enough and book_quiet):
+            and held_long_enough and book_quiet and fee_sized):
         # Nothing closed: this is what the entries cost. Park it on their
         # lots so the row at exit carries it, and learn the rate. A dip
         # too big to be a commission is a loss whose row is still on its
@@ -18695,7 +19007,14 @@ def _fills_assign_money(account: str, dreal: float | None, ts: float, date: str,
             per = abs(share) / q
             if 0 < per <= FILLS_MAX_COMM_PER_SIDE:
                 old = _fills_comm.get((account, root))
-                _fills_comm[(account, root)] = round(per if old is None else (old * 0.7 + per * 0.3), 4)
+                if old is None:
+                    _fills_comm[(account, root)] = round(per, 4)
+                elif 0.75 * old <= per <= 1.25 * old:
+                    # Within a quarter of what is known: a real rate change is
+                    # followed. Two fees in one dip (2× the rate) or a fee
+                    # split with a stray cent is not a rate, and taught as one
+                    # it prices every trade after it wrong.
+                    _fills_comm[(account, root)] = round(old * 0.7 + per * 0.3, 4)
         _fills_entries[account] = [e for e in _fills_entries.get(account) or [] if e not in parkable]
         _fills_dirty = True
         return False
@@ -18741,6 +19060,7 @@ def _fills_reconcile_book(account: str, shape: dict[str, int], row: dict, ts: fl
     for root in set(mine) | set(shape):
         if mine.get(root, 0) != shape.get(root, 0):
             _fills_mismatch[(account, root)] = ts - FILLS_BOOK_GRACE_S - 1
+            _fills_mismatch_seen.pop((account, root), None)
     _fills_sync_book(account, shape, row, ts)
 
 
@@ -18842,6 +19162,7 @@ def _fills_adopt_replay(account: str, shape: dict[str, int], ts: float) -> int:
             if l.get("brackets"):
                 l["brackets"] = list(l["brackets"])
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
         if new:
             _fills_lots[key] = new
             _fills_cash[key] = [list(x) for x in S.cash.get(key) or []]
@@ -18863,6 +19184,32 @@ def _fills_adopt_replay(account: str, shape: dict[str, int], ts: float) -> int:
         _fills_dirty = True
     return taken
 _fills_mismatch: dict[tuple[str, str], float] = {}   # (account, ROOT) -> since when they disagree
+_fills_mismatch_seen: dict[tuple[str, str], tuple] = {}   # (account, ROOT) -> (snapshot size, lots open) last judged
+_fills_price_doubt: set[str] = set()   # accounts whose lots match the snapshot in size but not in price
+
+
+def _fills_book_unsure(account: str) -> bool:
+    """Might a fill on this account still be unread? The lots and the
+    snapshot disagree in size — or agree in size by coincidence only: an
+    exit not read yet while the next entry's position is already up shows
+    the same +1 on both sides, and only the average price tells them apart."""
+    return account in _fills_price_doubt or any(k[0] == account for k in _fills_mismatch)
+
+
+def _fills_price_differs(key: tuple[str, str], row: dict) -> bool:
+    """Is the one lot open at a different price from the snapshot's
+    position? Judged only for a single lot, where the two must be the same
+    fill: how NinjaTrader averages a position built from several is not
+    something to hang a doubt on."""
+    lots = _fills_lots.get(key) or []
+    if len(lots) != 1 or len(_fills_cash.get(key) or [None]) != 1:
+        return False
+    snap = _pnl_avg_price(row, key[1])
+    try:
+        mine = float(lots[0].get("price") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return bool(snap and mine) and abs(snap - mine) > 0.005
 
 
 def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) -> None:
@@ -18884,18 +19231,42 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
     for key in [k for k in _fills_mismatch
                 if k[0] == account and k[1] not in mine and k[1] not in shape]:
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
+    doubt = False
     for root in set(mine) | set(shape):
         key = (account, root)
         have, want = mine.get(root, 0), shape.get(root, 0)
         if have == want:
             _fills_mismatch.pop(key, None)
+            _fills_mismatch_seen.pop(key, None)
+            doubt = doubt or (bool(want) and _fills_price_differs(key, row))
             continue
         lots = _fills_lots.get(key) or []
         snapshot_sourced = bool(lots) and all(not l.get("oid") for l in lots)
         if _fills_replay_pending(account):
             _fills_mismatch[key] = ts - FILLS_BOOK_GRACE_S - 1      # then judged at once, as at any boot
+            _fills_mismatch_seen.pop(key, None)
             continue
         since = _fills_mismatch.setdefault(key, ts)
+        # The grace is for ONE fill's line to reach the tail. When either
+        # side has moved since the last poll — another fill on the
+        # snapshot, a line read into the lots — the disagreement now is a
+        # different one and gets its own grace. Timed from the first
+        # disagreement instead, an account trading every few seconds with
+        # the log a couple of seconds behind never agreed with its
+        # snapshot for long enough to reset the clock: the lots were
+        # re-seeded while the next entry's line was merely late, that line
+        # then opened a second lot on top, and every row after it paired an
+        # entry with the exit before it — $0.00 trades carrying only their
+        # fees, twelve in a row (end to end, 2026-12-21).
+        # Judged by WHICH lots are open, not how many: an exit read and the
+        # next entry read between two polls leave the count where it was.
+        now_seen = (want, tuple((round(float(l.get("ts") or 0.0), 3), int(l.get("qty") or 0))
+                                for l in lots))
+        seen = _fills_mismatch_seen.get(key)
+        if seen is not None and seen != now_seen:
+            since = _fills_mismatch[key] = ts
+        _fills_mismatch_seen[key] = now_seen
         # Every lot waits out the grace — the one adopted from a snapshot
         # too. The bridge shows an exit a second before the tail reads
         # it; a lot dropped in that second leaves the exit's fill with
@@ -18906,6 +19277,7 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
         if ts - since < FILLS_BOOK_GRACE_S:
             continue
         _fills_mismatch.pop(key, None)
+        _fills_mismatch_seen.pop(key, None)
         _fills_cash.pop(key, None)          # NinjaTrader's view is re-derived from the lots at the next fill
         if not want:
             _fills_lots.pop(key, None)
@@ -18937,6 +19309,10 @@ def _fills_sync_book(account: str, shape: dict[str, int], row: dict, ts: float) 
             logger.info(f"FILLS  {account} {root}: snapshot shows {want:+d}, lots had {have:+d} — "
                         "re-seeded from the snapshot")
         _fills_dirty = True
+    if doubt:
+        _fills_price_doubt.add(account)
+    else:
+        _fills_price_doubt.discard(account)
 
 
 # ---------- Rebuilding a day from NinjaTrader's log ----------
@@ -19816,6 +20192,7 @@ def _pnl_observe(live: dict, now: float | None = None,
                 if _fills_replayed is not None:
                     _fills_adopt_replay(name, shape, ts)
                 _fills_sync_book(name, shape, row, ts)
+                _fills_rate_from_snapshot(name, prev["shape"], shape, dreal)
                 money = dreal if dreal is not None else (dcash if realized is None else None)
                 if _fills_assign_money(name, money, ts, date, day["trades"], shape):
                     _pnl_dirty = True
